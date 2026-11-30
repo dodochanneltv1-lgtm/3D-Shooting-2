@@ -1,0 +1,1607 @@
+อัปเดต: ระบบต้นแบบนี้ถูกรวมใช้งานแล้วใน ../Characters.js โดยใช้ ../WearableClothSystem.js
+- ชุดรัดรูปจะสร้างเมื่อเลือกเสื้อชั้นใน และเสื้อครอปจะหยุดที่ช่วงอกเพื่อคงหน้าท้องที่เปิดไว้
+- เสื้อคลุมแบบโมดูลาร์ใช้ตัวสร้างผ้าตามความยาวของแจ็กเก็ต โค้ทยาว และผ้าคลุม
+- เสื้อสนาม/เสื้อชั้นในกันหนาวใช้แขนผ้ายาว เสื้อครอปใช้แขนสั้น และแจ็กเก็ต/โค้ทมีแขนผ้าชั้นนอก
+- ตัวชนแขนซ้าย/ขวาใช้ tag แยก armL และ armR ให้แขนเสื้อชนเฉพาะแขนของตัวเอง
+- กระโปรงใช้ solver รุ่นนี้พร้อม OBB collision; จุดอัปเดตปกติและ ragdoll ส่ง collision data ให้ผ้า
+- เมื่อปิด cloth physics ตาม LOD จะเริ่มต้นรูปทรงผ้าไว้ก่อน เพื่อให้ยังแสดงผลได้
+
+ตัวอย่างการเชื่อมด้านล่างเป็นแนวทางเดิมสำหรับอ้างอิง ไม่ต้องนำไปวางซ้ำ
+
+วิธีนำไปเชื่อมเข้ากับ Characters.js
+ใน Characters.js แก้ไขเพียง 3 จุดครับ:
+ใน createArticulatedCharacter (เปลี่ยนลำตัวจาก BoxGeometry ทึบ เป็นหุ่นผิวหนัง/ชุดชั้นใน แล้วเพิ่มผ้าสวมทับ):
+JavaScript
+// ใช้ชุดรัดรูปชั้นในเป็นผ้าคลุมทับ chest & hips (แทนการแปะแผ่นแข็ง)
+const bodysuit = createWearableBodysuit({
+  chest, hips, prof, root, parentGroup: strandGroup,
+  baseHex: mats.palette.innerShirt,
+  trimHex: mats.palette.cloth,
+  castShadow
+});
+clothSheets.push(bodysuit);
+
+// ถ้าเป็นชุดโค้ท ก็ใช้ createWearableCoat ทับอีกชั้น (ไม่ต้องใช้ BoxGeometry บน chest แล้ว)
+if (chosenOutfit === 'jacket_coat' || chosenOutfit === 'tactical_coat') {
+  clothSheets.push(createWearableCoat({ chest, prof, mat: mats.coat, root, parentGroup: strandGroup, castShadow }));
+}
+หมายเหตุ: ใน combat_skirt แนะนำให้ตั้ง collideBoxes: true เพิ่มเข้าไปด้วย จะช่วยกันมุมกล่อง hips ทะลุกระโปรงเวลาวิ่งเร็วได้ดียิ่งขึ้นครับ
+ใน updateArticulatedCharacter (ขั้นตอนที่ 6 ท้ายฟังก์ชัน):
+JavaScript
+if (u.dynamicStrands?.length || u.clothSheets?.length) {
+  root.updateMatrixWorld(true);
+  const col = buildBodyCollisionData(j, prof);
+  for (const st of u.dynamicStrands || []) { st.step(physicsDt, col.spheres, floorY); st.syncVisuals(); }
+  for (const sh of u.clothSheets || []) {
+    sh.tetherScale = 1;
+    sh.step(physicsDt, col.spheres, floorY, col.boxes);
+    sh.syncVisuals();
+  }
+}
+ใน stepCharacterRagdoll (เมื่อตัวละครตาย/ล้ม):
+JavaScript
+if (u.dynamicStrands?.length || u.clothSheets?.length) {
+  const col = buildBodyCollisionData(j, prof);
+  for (const st of u.dynamicStrands || []) { st.step(safeDt, col.spheres, floorY); st.syncVisuals(); }
+  for (const sh of u.clothSheets || []) {
+    // ชุดรัดรูปชั้นในยังคง tether = 1.0 เพื่อเกาะตัวตอนล้ม ส่วนโค้ท/กระโปรงลด tether ให้ทิ้งตัวลงพื้น
+    sh.tetherScale = sh === bodysuit ? 1.0 : 0.22;
+    sh.step(safeDt, col.spheres, floorY, col.boxes);
+    sh.syncVisuals();
+  }
+}
+
+3. คำอธิบายหลักการทำงานของระบบ
+1) โครงสร้างเสื้อผ้า 2 ชั้น (Layered Cloth Architecture)
+ชั้นใน (Bodysuit - skin: 0.015): ปักหมุดรอบคอเสื้อ (r = 0) แล้วขยายคลุมบ่า (r = 1) จากนั้นขึ้นรูปเป็นทรง Superellipse ครอบลงมาถึงสะโพก ใช้ tether ค่อนข้างสูง (top: 0.44 -> bottom: 0.30) และ elasticity: 0.78 เพื่อให้มีแรงรัดรูปเหมือนผ้ายืด แต่ยังนูนตามหน้าอกและย่น/กระเพื่อมเวลาโดนยิงได้
+ชั้นนอก (Skirt / Coat - skin: 0.022): ใช้ค่า skin สูงกว่าชั้นใน (2.2 ซม.) และค่า tether ที่ชายเสื้อเป็น 0 (หรือต่ำมาก) เพื่อให้ชายเสื้อ/กระโปรงทิ้งตัวตามแรงโน้มถ่วงและปลิวตามขาได้อิสระโดยไม่จมลงไปในเสื้อชั้นใน
+2) ทำไมต้องใช้ "ตัวชนผสม" (Spheres + Exact OBB + Dynamic Bust)
+ตัวละครใน Characters.js ประกอบจากรูปทรงหลายแบบ การใช้ Sphere อย่างเดียวเหมือนเดิมจึงมีจุดบอดที่ทำให้ทะลุ:
+หน้าอก (chest) และสะโพก (hips) เป็น BoxGeometry: ถ้าเอา Sphere ไปดัน มุมกล่องที่ 45° จะแหลมโผล่ออกมาเสมอ การใส่ Exact OBB Box Collision (แปลงจุดผ้าเข้า invMat ของกระดูกแล้วเช็คระยะผิวกล่อง ±half + skin) ทำให้กันมุมกล่องได้ 100% และตรงช่วงกลางลำตัวมีการใส่ yBias เพื่อบังคับให้ดันออกด้านข้าง/หน้า-หลัง (X/Z) ไม่ให้ขอบผ้าถูกดีดขึ้นไปกองที่คอ
+เอว (waist) เป็น CylinderGeometry ที่ก้นบาน: ใน Characters.js ชิ้นเอวมีรัศมีด้านล่างเท่ากับ pelvisW * 0.47 (กว้างเท่ากันทั้งแกน X และ Z) จึงต้องวาง Sphere 4 ลูกเรียงไล่ระดับรัศมี (tightWaist) ตามทรงกระบอกจริง ไม่เช่นนั้นส่วนล่างของกระบอกจะทะลุหน้าท้องออกมา
+หน้าอก (bustL, bustR) ขยับได้จริง: ดึงพิกัดโลกของ BUST_SQUASH_CENTER ใหม่ทุกเฟรมหลัง BustPuddingPhysics คำนวณเสร็จ ทำให้เวลาวิ่ง กระโดด หรือโดนยิง หน้าอกจะดันเสื้อผ้าให้นูนและเด้งตามจริงโดยไม่ทะลุ
+3) การยึด 2 กระดูก (anchorBone = chest + lowerBone = hips)
+เพราะระหว่างอกกับสะโพกมีข้อต่อเอว (waist) คั่นอยู่:
+ถ้าใช้ chest อย่างเดียว เวลาก้มตัว ย่อตัว หรือโดนยิงที่เอว (waistFlinch), ชายเสื้อด้านล่างจะลอยหรือแทงทะลุสะโพก
+ระบบจึงแปลง restLocal ของแถวช่วงล่าง (ตั้งแต่ lowerStart = 0.55 ลงไป) ไปเก็บไว้ในพิกัดของ hips ด้วย แล้วค่อย ๆ เบลนด์ตำแหน่งเป้าหมาย tether จาก chest ไปหา hips ทำให้เสื้อรัดรูปบิดและโค้งตามเอวได้อย่างเป็นธรรมชาติ
+4) การกันเส้นขอบผ้าตัดทะลุมุมกล่อง (pushMid + Vertex Pass)
+ถึงแม้จุดมุม (Vertex) ทั้ง 4 จุดของแผ่นผ้าจะอยู่นอกกล่อง แต่เส้นเชื่อมตรงระหว่างจุดอาจพาดตัดมุมแหลม 90° ของ hips หรือ chest เข้าไปด้านในได้ ระบบจึงแก้ 3 ขั้นในฟังก์ชัน pushOutCollisions():
+ดันจุด Vertex ออกจาก Spheres และ OBBs
+ดัน จุดกึ่งกลางขอบแนวตั้ง, กึ่งกลางขอบแนวนอน, และจุดศูนย์กลางสี่เหลี่ยม (pushMid) โดยกระจายแรงดันกลับไปที่จุดมุมที่ขยับได้
+ย้ำ collidePoint ที่จุด Vertex อีกรอบหลัง pushMid เพื่อล็อกไม่ให้การกระจายแรงดันเบียดจุดข้างเคียงกลับเข้าไปในร่างกายครับ
+5) เรื่องประสิทธิภาพ (Performance)
+Bodysuit (32 × 12) มี 384 จุด และ Coat (26 × 13) มี 338 จุด — ใช้เวลาคำนวณบน CPU ราว 0.5–1.0 ms ต่อ 1 ตัวละคร
+เมื่อนำไปใช้ใน index.html ซึ่งมีตัวจำกัดระยะฟิสิกส์ตัวละคร (MAX_CHARACTER_PHYSICS_MODELS = 8 ตัวที่อยู่ใกล้ < 20m และอยู่ในมุมกล้อง) จะได้ภาพผ้าคลุมสมจริงในระยะใกล้โดยที่เฟรมเรตระยะไกลไม่ตกครับ (ตัวที่ไกลกว่า 20m แนะนำให้ซ่อน/ปิด step ของผ้าหรือแสดงเป็นหุ่น LOD ตามระบบเดิมที่มีอยู่แล้ว)
+
+-----------------------------------------------------------------------
+
+
+
+
+แก้ระบบชุดใหม่
+ตัวอย่าง จากโค้ดทดสอบ html
+
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arm OBBs + Expanded Armor Over Inner Shirt Demo</title>
+  <style>
+    * { box-sizing: border-box; user-select: none; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0f172a; font-family: system-ui, -apple-system, sans-serif; color: #e2e8f0; }
+    #c { display: block; width: 100%; height: 100%; }
+    .panel {
+      position: fixed; top: 12px; left: 12px; width: 340px; max-height: calc(100vh - 24px);
+      overflow-y: auto; padding: 14px; border-radius: 12px;
+      background: rgba(15, 23, 42, 0.88); backdrop-filter: blur(10px);
+      border: 1px solid rgba(148, 163, 184, 0.25); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      font-size: 12.5px; z-index: 10;
+    }
+    h1 { margin: 0 0 4px; font-size: 15px; color: #38bdf8; }
+    .sub { margin: 0 0 10px; font-size: 11.5px; color: #94a3b8; line-height: 1.4; }
+    .group { margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid rgba(148, 163, 184, 0.16); }
+    .group:last-child { border-bottom: none; margin-bottom: 0; padding-bottom: 0; }
+    label.title { display: block; font-weight: 700; margin-bottom: 5px; color: #cbd5e1; font-size: 12px; }
+    select, button {
+      width: 100%; padding: 7px 9px; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.3);
+      background: #1e293b; color: #f8fafc; font-size: 12px; cursor: pointer;
+    }
+    select:focus, button:hover { border-color: #38bdf8; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+    .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; margin-top: 6px; }
+    button.active { background: #0284c7; border-color: #7dd3fc; font-weight: 700; }
+    button.danger { background: #b91c1c; border-color: #fca5a5; font-weight: 700; }
+    button.danger:hover { background: #dc2626; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 11.5px; }
+    input[type="range"] { flex: 1; accent-color: #38bdf8; }
+    .chk { display: flex; align-items: center; gap: 7px; margin-top: 6px; cursor: pointer; font-size: 12px; }
+    .chk input { accent-color: #38bdf8; cursor: pointer; }
+    .stats {
+      position: fixed; top: 12px; right: 12px; padding: 10px 14px; border-radius: 10px;
+      background: rgba(15, 23, 42, 0.84); border: 1px solid rgba(148, 163, 184, 0.25);
+      font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.55; color: #a7f3d0; z-index: 10;
+    }
+    .err {
+      position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      max-width: 440px; padding: 16px 20px; border-radius: 12px; display: none;
+      background: rgba(127, 29, 29, 0.95); border: 1px solid #fca5a5; color: #fee2e2;
+      font-size: 13px; line-height: 1.5; z-index: 99;
+    }
+    .hint {
+      position: fixed; bottom: 12px; right: 12px; padding: 8px 12px; border-radius: 8px;
+      background: rgba(15, 23, 42, 0.78); color: #cbd5e1; font-size: 11.5px; z-index: 10;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div class="err" id="err-box"></div>
+
+  <div class="panel">
+    <h1>ชุดผ้า + เกราะนอก + Arm OBBs</h1>
+    <p class="sub">เพิ่ม <b>OBB แขน/มือ</b> ให้แขนเสื้อ-โค้ท และ <b>ขยายเกราะอก/เข็มขัด/สายบ่า</b> ให้ครอบทับเสื้อชั้นใน</p>
+
+    <div class="group">
+      <label class="title">1. ตัวละคร &amp; เลเยอร์ชุด</label>
+      <div class="grid2">
+        <button id="g-female" class="active">หญิง (มี Bust Physics)</button>
+        <button id="g-male">ชาย</button>
+      </div>
+      <div style="margin-top:6px;">
+        <select id="sel-sleeve">
+          <option value="none">เสื้อชั้นในแขนกุด</option>
+          <option value="short">เสื้อชั้นในแขนสั้น</option>
+          <option value="long" selected>เสื้อชั้นในแขนยาว (Arm OBB)</option>
+        </select>
+      </div>
+      <div style="margin-top:6px;">
+        <select id="sel-pants">
+          <option value="none">ไม่ใส่กางเกง</option>
+          <option value="short">กางเกงขาสั้น (ชิ้นเดียวมีเป้า)</option>
+          <option value="tight">กางเกงขายาวรัดรูป (ชิ้นเดียวมีเป้า)</option>
+          <option value="cargo" selected>กางเกงขายาวคาร์โก้ (ชิ้นเดียวมีเป้า)</option>
+        </select>
+      </div>
+      <div style="margin-top:6px;">
+        <select id="sel-outer">
+          <option value="none" selected>เฉพาะเสื้อชั้นใน + กางเกง + เกราะ</option>
+          <option value="combat_skirt">ทับด้วยกระโปรง (combat_skirt)</option>
+          <option value="jacket_coat_cloth">ทับด้วยโค้ทเปิดหน้าแขนยาว (บนสุด)</option>
+          <option value="skirt_and_coat">กระโปรง + โค้ทเปิดหน้าซ้อนบนสุด!</option>
+        </select>
+      </div>
+      <label class="chk"><input type="checkbox" id="chk-armor" checked /> ใส่เกราะอก + สายบ่า + เข็มขัด (ครอบทับเสื้อชั้นใน)</label>
+      <label class="chk"><input type="checkbox" id="chk-bare-base" checked /> หุ่นชั้นในเป็นสีผิวหนังล้วน (เช็กทะลุชัดสุด)</label>
+      <label class="chk"><input type="checkbox" id="chk-wire" /> แสดงโครงลวดผ้า (Wireframe)</label>
+    </div>
+
+    <div class="group">
+      <label class="title">2. ท่าทางทดสอบ</label>
+      <div class="grid3" id="pose-btns">
+        <button data-pose="idle" class="active">ยืนนิ่ง</button>
+        <button data-pose="aim">เล็งปืน (งอศอก)</button>
+        <button data-pose="walk">เดิน</button>
+        <button data-pose="sprint">วิ่งเร็ว</button>
+        <button data-pose="crouch">นั่งย่อ (งอเข่า)</button>
+        <button data-pose="prone">นอนคว่ำ</button>
+        <button data-pose="jump">กระโดด</button>
+      </div>
+      <div class="grid2" style="margin-top:6px;">
+        <button id="btn-hit-gut" class="danger">ยิงโดนเอว</button>
+        <button id="btn-hit-leg" class="danger">ยิงโดนขา</button>
+        <button id="btn-ragdoll" class="danger">ล้ม Ragdoll</button>
+        <button id="btn-reset">รีเซ็ตท่ายืน</button>
+      </div>
+    </div>
+
+    <div class="group">
+      <label class="title">3. ปรับจูน &amp; Debug</label>
+      <div class="row"><span>Skin ชั้นใน: <b id="v-skin">14mm</b></span><input id="s-skin" type="range" min="6" max="26" value="14" /></div>
+      <div class="row"><span>ความกระชับ (Tether): <b id="v-tether">1.0x</b></span><input id="s-tether" type="range" min="0" max="200" value="100" /></div>
+      <label class="chk"><input type="checkbox" id="chk-spheres" /> แสดง Collision Spheres + Arm/Torso OBBs</label>
+    </div>
+  </div>
+
+  <div class="stats" id="stats">กำลังโหลด Three.js...</div>
+  <div class="hint">ลากซ้ายหมุนกล้อง • ลากขวาเลื่อน • Scroll ซูม</div>
+
+  <script>
+    const showErr = (msg) => {
+      const box = document.getElementById('err-box');
+      if (box) { box.style.display = 'block'; box.innerHTML = '<b>เกิดข้อผิดพลาด:</b><br>' + msg; }
+    };
+    window.addEventListener('error', (e) => showErr(e.message || 'Unknown error'));
+    window.addEventListener('unhandledrejection', (e) => showErr(e.reason?.message || String(e.reason)));
+  </script>
+
+  <script type="module">
+    import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.165.0/build/three.module.js';
+
+    const V3 = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+    const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+    const damp = (cur, target, rate, dt) => cur + (target - cur) * (1 - Math.exp(-rate * dt));
+
+    function softClamp(x, lo, hi, band = 0.15) {
+      if (x > hi - band) return (hi - band) + band * Math.tanh((x - (hi - band)) / band);
+      if (x < lo + band) return (lo + band) - band * Math.tanh(((lo + band) - x) / band);
+      return x;
+    }
+    function reactStep(o, pk, vk, dt, min, max, opt) {
+      const drag = opt?.drag ?? 20, gain = opt?.gain ?? 0.5, hold = opt?.hold ?? 0.10, holdLim = opt?.holdLimit ?? 0.14;
+      const retRate = opt?.retRate ?? 4.0, retMax = opt?.retMax ?? 1.1;
+      const hk = pk + '_hold', rk = pk + '_relax';
+      let x = o[pk], v = o[vk];
+      const vCap = (v > 0 ? max : -min) * drag / gain;
+      if (v > vCap) v = vCap; else if (v < -vCap) v = -vCap;
+      if (Math.abs(v) > 0.25) {
+        const lim = v > 0 ? max : min;
+        const f = lim !== 0 ? clamp(x / lim, 0, 1) : 1;
+        v *= Math.exp(-drag * dt) * (1 - f * f);
+        x += v * gain * dt;
+        o[hk] = f > 0.92 ? hold + holdLim : hold;
+        o[rk] = 0;
+      } else {
+        v = 0;
+        const h = o[hk] || 0;
+        if (h > 0) o[hk] = h - dt;
+        else if (x !== 0) {
+          const r = Math.min(1, (o[rk] || 0) + dt * 3);
+          o[rk] = r;
+          const ax = Math.abs(x);
+          const sp = Math.min(ax * retRate, retMax) * r * r * (3 - 2 * r);
+          const nx = Math.max(0, ax - sp * dt);
+          x = nx < 1e-4 ? 0 : Math.sign(x) * nx;
+        }
+      }
+      o[pk] = clamp(x, min, max);
+      o[vk] = v;
+    }
+
+    const CHARACTER_PROFILES = {
+      male: {
+        gender: 'male', hipY: 0.94,
+        pelvisW: 0.34, pelvisH: 0.15, pelvisD: 0.24,
+        waistW: 0.31, waistH: 0.17, waistD: 0.21,
+        chestW: 0.42, chestH: 0.33, chestD: 0.26,
+        shoulderX: 0.25, upperArmR: 0.062, forearmR: 0.050, armL1: 0.28, armL2: 0.27,
+        hipX: 0.115, thighR: 0.088, shinR: 0.068, thighL: 0.40, shinL: 0.40, footH: 0.11,
+        headScale: [1, 1, 1], hasBustPhysics: false,
+        gait: { hipSwayZ: 0.025, hipTwistY: 0.060, strideLen: 0.62, cadence: 1.0 }
+      },
+      female: {
+        gender: 'female', hipY: 0.92,
+        pelvisW: 0.35, pelvisH: 0.14, pelvisD: 0.25,
+        waistW: 0.23, waistH: 0.17, waistD: 0.17,
+        chestW: 0.33, chestH: 0.31, chestD: 0.20,
+        shoulderX: 0.195, upperArmR: 0.047, forearmR: 0.038, armL1: 0.26, armL2: 0.25,
+        hipX: 0.105, thighR: 0.083, shinR: 0.057, thighL: 0.39, shinL: 0.39, footH: 0.11,
+        headScale: [0.92, 0.95, 0.92], hasBustPhysics: true,
+        gait: { hipSwayZ: 0.055, hipTwistY: 0.095, strideLen: 0.58, cadence: 1.08 }
+      }
+    };
+
+    function makeMesh(geo, mat, x = 0, y = 0, z = 0, cs = true) {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x, y, z); m.castShadow = cs; m.receiveShadow = true;
+      return m;
+    }
+
+    const BUST_SQUASH_CENTER = V3(0, -0.008, -0.050);
+
+    class BustPuddingPhysics {
+      constructor() {
+        this.k = 170; this.c = 17.0;
+        this.left = { pos: V3(), vel: V3(), compress: 0 };
+        this.right = { pos: V3(), vel: V3(), compress: 0 };
+        this.init = false; this.prevChestPos = V3(); this.prevChestVel = V3();
+        this.breathPhase = Math.random() * Math.PI * 2;
+      }
+      addImpulse(ix, iy, iz, side = 0) {
+        if (side <= 0) { this.left.vel.x += ix * 0.92; this.left.vel.y += iy; this.left.vel.z += iz; }
+        if (side >= 0) { this.right.vel.x += ix * 1.08; this.right.vel.y += iy * 0.95; this.right.vel.z += iz; }
+      }
+      step(dt, chestBone) {
+        chestBone.updateWorldMatrix(true, false);
+        const invChestQ = new THREE.Quaternion();
+        chestBone.getWorldQuaternion(invChestQ).invert();
+        const chestPos = chestBone.getWorldPosition(V3());
+        if (!this.init || chestPos.distanceTo(this.prevChestPos) > 1.2) {
+          this.prevChestPos.copy(chestPos); this.prevChestVel.set(0, 0, 0); this.init = true; return;
+        }
+        const instVel = chestPos.clone().sub(this.prevChestPos).divideScalar(dt);
+        const smoothVel = this.prevChestVel.clone().lerp(instVel, clamp(dt * 14, 0, 1));
+        const accWorld = smoothVel.clone().sub(this.prevChestVel).divideScalar(dt);
+        this.prevChestPos.copy(chestPos); this.prevChestVel.copy(smoothVel);
+        if (accWorld.lengthSq() > 28 * 28) accWorld.setLength(28);
+
+        const fLocal = V3(0, -9.81, 0).sub(accWorld).applyQuaternion(invChestQ);
+        fLocal.y += 9.81;
+        this.breathPhase += dt * 2.1;
+        fLocal.y += Math.cos(this.breathPhase) * 0.65;
+        fLocal.z += Math.sin(this.breathPhase) * 0.55;
+
+        const sub = 3, h = dt / sub;
+        const solve = (node, fx, fy, fz) => {
+          for (let i = 0; i < sub; i++) {
+            const ax = -this.k * node.pos.x - this.c * node.vel.x + fx * 0.72;
+            const ay = -this.k * node.pos.y - this.c * node.vel.y + fy * 0.92;
+            const az = -this.k * node.pos.z - this.c * node.vel.z + fz * 0.68;
+            node.vel.x += ax * h; node.vel.y += ay * h; node.vel.z += az * h;
+            node.pos.x = clamp(node.pos.x + node.vel.x * h, -0.17, 0.17);
+            node.pos.y = clamp(node.pos.y + node.vel.y * h, -0.24, 0.22);
+            node.pos.z = clamp(node.pos.z + node.vel.z * h, -0.17, 0.14);
+          }
+        };
+        solve(this.left, fLocal.x, fLocal.y, fLocal.z);
+        solve(this.right, fLocal.x * 0.94, fLocal.y * 1.06, fLocal.z);
+      }
+    }
+
+    const _obbLoc = V3(), _midTmp = V3(), _midBefore = V3(), _midDelta = V3(), _toLowerMat = new THREE.Matrix4();
+
+    class VerletClothSheet {
+      constructor({
+        anchorBone, lowerBone = null, lowerStart = 0.55,
+        pinsLocal = null, restFn = null, cols, rows, rowHeight = 0.04, flareOut = 0.005, closedLoop = false,
+        mat, root, parentGroup, castShadow = true, damping = 1.65, flutter = 0.18,
+        stretchV = 0.94, compressV = 0.65, stretchH = 0.78, compressH = 0.05,
+        shearStretch = 0.20, shearCompress = 0.03, bendV = 0.06, bendH = 0.03,
+        elasticity = 0.6, maxStretch = 1.28, skin = 0.012, maxMove = 0.08, maxSpeed = 3.5,
+        collide = null, collideBoxes = false, tether = null, pleatDepth = 0, liftScale = 1, colorFn = null,
+        clothRole = 'other', renderOrder = 0
+      }) {
+        this.anchorBone = anchorBone; this.lowerBone = lowerBone;
+        this.pinsLocal = pinsLocal ? pinsLocal.map((p) => p.clone()) : [];
+        this.cols = cols; this.rows = rows; this.closedLoop = closedLoop; this.root = root;
+        this.clothRole = clothRole; this.baseSkin = skin;
+        this.damping = clamp(damping, 3.2, 7.0); this.flutter = flutter * 0.35;
+        this.elasticity = clamp(elasticity, 0, 0.9); this.maxStretch = Math.max(1.05, maxStretch);
+        this.skin = skin; this.maxMove = maxMove; this.maxSpeed = maxSpeed;
+        this.collide = collide; this.collideBoxes = collideBoxes;
+        this.liftScale = liftScale * 0.25; this.tetherScale = 1;
+        this._fbuf = null; this._sp = null; this._prevC = null;
+        this._pinW = Array.from({ length: cols }, () => V3()); this._tmpLower = V3();
+        this._prevAnchorInverse = new THREE.Matrix4(); this._anchorDelta = new THREE.Matrix4();
+        this._anchorFrameReady = false; this.init = false; this.time = Math.random() * 10;
+
+        const totalPts = cols * rows;
+        this.pts = Array.from({ length: totalPts }, () => V3());
+        this.old = Array.from({ length: totalPts }, () => V3());
+        this.constraints = [];
+
+        const rest = [];
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            if (restFn) {
+              const pt = restFn(r, c, rows, cols);
+              rest.push(pt);
+              if (r === 0 && !pinsLocal) this.pinsLocal.push(pt.clone());
+            } else {
+              const pin = this.pinsLocal[c];
+              const radial = V3(pin.x, 0, pin.z);
+              if (radial.lengthSq() > 1e-5) radial.normalize(); else radial.set(0, 0, 1);
+              const pl = pleatDepth > 0 ? (c % 2 === 0 ? 1 : -1) * pleatDepth * (r / Math.max(1, rows - 1)) : 0;
+              rest.push(pin.clone().addScaledVector(radial, r * flareOut + pl).add(V3(0, -r * rowHeight, 0)));
+            }
+          }
+        }
+        this.restLocal = rest;
+
+        this.restLowerLocal = null; this._lowerBlend = null;
+        if (lowerBone) {
+          root.updateMatrixWorld(true); anchorBone.updateWorldMatrix(true, false); lowerBone.updateWorldMatrix(true, false);
+          _toLowerMat.copy(lowerBone.matrixWorld).invert().multiply(anchorBone.matrixWorld);
+          this.restLowerLocal = rest.map((p) => p.clone().applyMatrix4(_toLowerMat));
+          this._lowerBlend = new Float32Array(totalPts);
+          for (let r = 0; r < rows; r++) {
+            const t = clamp((r / Math.max(1, rows - 1) - lowerStart) / Math.max(0.01, 1 - lowerStart), 0, 1);
+            for (let c = 0; c < cols; c++) this._lowerBlend[r * cols + c] = t;
+          }
+        }
+
+        this._tgtW = rest.map(() => V3());
+        this._tetherK = new Float32Array(totalPts);
+        if (tether) {
+          const curve = tether.curve ?? 2;
+          for (let r = 0; r < rows; r++) {
+            const t = r / Math.max(1, rows - 1);
+            const k = tether.top * Math.pow(1 - t, curve) + tether.bottom * t;
+            for (let c = 0; c < cols; c++) this._tetherK[r * cols + c] = k;
+          }
+        }
+        this._hasTether = !!tether;
+
+        const idx = (r, c) => r * cols + ((c % cols + cols) % cols);
+        const addC = (a, b, stretch, compress, minRatio = 0.0, elastic = false) =>
+          this.constraints.push({ a, b, d: rest[a].distanceTo(rest[b]), stretch, compress, minRatio, elastic });
+
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            if (r < rows - 1) addC(idx(r, c), idx(r + 1, c), stretchV, compressV, 0.0, true);
+            if (r < rows - 2) addC(idx(r, c), idx(r + 2, c), bendV, bendV * 0.5);
+            if (closedLoop || c < cols - 1) {
+              addC(idx(r, c), idx(r, c + 1), stretchH, compressH, 0.50, true);
+              if (r < rows - 1) { addC(idx(r, c), idx(r + 1, c + 1), shearStretch, shearCompress); addC(idx(r, c + 1), idx(r + 1, c), shearStretch, shearCompress); }
+            }
+            if (closedLoop || c < cols - 2) addC(idx(r, c), idx(r, c + 2), bendH, bendH * 0.4);
+          }
+        }
+
+        const indices = [];
+        for (let r = 0; r < rows - 1; r++) {
+          const maxC = closedLoop ? cols : cols - 1;
+          for (let c = 0; c < maxC; c++) {
+            const a = idx(r, c), b = idx(r, c + 1), c0 = idx(r + 1, c), d = idx(r + 1, c + 1);
+            indices.push(a, c0, b, b, c0, d);
+          }
+        }
+        this.posAttr = new THREE.BufferAttribute(new Float32Array(totalPts * 3), 3);
+        this.geo = new THREE.BufferGeometry();
+        this.geo.setAttribute('position', this.posAttr);
+        if (colorFn) {
+          const col = new Float32Array(totalPts * 3);
+          for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+            const k = colorFn(r, c, rows, cols), o = (r * cols + c) * 3;
+            col[o] = k.r; col[o + 1] = k.g; col[o + 2] = k.b;
+          }
+          this.geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+        }
+        this.geo.setIndex(indices);
+        this.mesh = new THREE.Mesh(this.geo, mat);
+        this.mesh.castShadow = castShadow; this.mesh.receiveShadow = true; this.mesh.frustumCulled = false;
+        this.mesh.renderOrder = renderOrder;
+        parentGroup.add(this.mesh);
+      }
+
+      addImpulse(ix, iy, iz) {
+        for (let i = this.cols; i < this.pts.length; i++) {
+          const r = Math.floor(i / this.cols), k = (r / Math.max(1, this.rows - 1)) * 0.016;
+          this.old[i].x -= ix * k; this.old[i].y -= iy * k; this.old[i].z -= iz * k;
+        }
+      }
+      _syncSpheres(src, t) {
+        const n = src.length;
+        if (!this._sp || this._sp.length !== n) {
+          this._sp = src.map((sp) => ({ c: sp.c.clone(), r: sp.r + this.skin }));
+          this._prevC = src.map((sp) => sp.c.clone());
+        }
+        for (let k = 0; k < n; k++) { this._sp[k].c.lerpVectors(this._prevC[k], src[k].c, t); this._sp[k].r = src[k].r + this.skin; }
+      }
+      _rememberSpheres(src) { for (let k = 0; k < src.length; k++) this._prevC[k].copy(src[k].c); }
+      _filterSpheres(src) {
+        if (!this.collide) return src;
+        if (!this._fbuf) this._fbuf = [];
+        let n = 0;
+        for (let k = 0; k < src.length; k++) {
+          const s = this.collide[src[k].tag]; if (!s) continue;
+          const e = this._fbuf[n] || (this._fbuf[n] = { c: null, r: 0 });
+          e.c = src[k].c; e.r = src[k].r * s; n++;
+        }
+        this._fbuf.length = n; return this._fbuf;
+      }
+
+      step(dt, collisionSpheres = [], floorY = 0, bodyOBBs = []) {
+        collisionSpheres = this._filterSpheres(collisionSpheres);
+        this.anchorBone.updateWorldMatrix(true, false);
+        const anchorWorld = this.anchorBone.matrixWorld;
+        if (this.init && this._anchorFrameReady) {
+          this._anchorDelta.multiplyMatrices(anchorWorld, this._prevAnchorInverse);
+          for (let i = 0; i < this.pts.length; i++) { this.pts[i].applyMatrix4(this._anchorDelta); this.old[i].applyMatrix4(this._anchorDelta); }
+        }
+        this._prevAnchorInverse.copy(anchorWorld).invert(); this._anchorFrameReady = true;
+
+        const cols = this.cols;
+        for (let c = 0; c < cols; c++) this._pinW[c].copy(this.pinsLocal[c]).applyMatrix4(anchorWorld);
+        const pin0W = this._pinW[0];
+
+        if (this._hasTether) {
+          if (this.lowerBone) {
+            this.lowerBone.updateWorldMatrix(true, false);
+            const lmw = this.lowerBone.matrixWorld;
+            for (let i = cols; i < this.pts.length; i++) {
+              this._tgtW[i].copy(this.restLocal[i]).applyMatrix4(anchorWorld);
+              const b = this._lowerBlend[i];
+              if (b > 0) { this._tmpLower.copy(this.restLowerLocal[i]).applyMatrix4(lmw); this._tgtW[i].lerp(this._tmpLower, b); }
+            }
+          } else {
+            for (let i = cols; i < this.pts.length; i++) this._tgtW[i].copy(this.restLocal[i]).applyMatrix4(anchorWorld);
+          }
+        }
+
+        const floorAt = (x, z) => (typeof floorY === 'function' ? floorY(x, z) : floorY) || 0;
+        this._syncSpheres(collisionSpheres, 1);
+        const cbSpec = this.collideBoxes, boxCheckAll = cbSpec === true;
+
+        const collidePoint = (p, fl) => {
+          const sps = this._sp;
+          for (let k = 0; k < sps.length; k++) {
+            const sp = sps[k], c = sp.c, r = sp.r;
+            const dx = p.x - c.x, dy = p.y - c.y, dz = p.z - c.z, d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 >= r * r) continue;
+            const d = Math.sqrt(d2);
+            if (d > 1e-5) { const k2 = r / d; p.set(c.x + dx * k2, c.y + dy * k2, c.z + dz * k2); }
+            else p.set(c.x, c.y + r, c.z);
+            if (p.y < fl) {
+              const dyf = fl - c.y, rh2 = r * r - dyf * dyf, hl = Math.hypot(dx, dz);
+              if (rh2 > 0 && hl > 1e-5) { const k3 = Math.sqrt(rh2) / hl; p.x = c.x + dx * k3; p.z = c.z + dz * k3; }
+              p.y = fl;
+            }
+          }
+          if (cbSpec && bodyOBBs.length) {
+            const sk = this.skin;
+            for (let bIdx = 0; bIdx < bodyOBBs.length; bIdx++) {
+              const b = bodyOBBs[bIdx];
+              const match = boxCheckAll || cbSpec[b.tag] || (b.isForearm && cbSpec.forearm);
+              if (!match) continue;
+              _obbLoc.copy(p).applyMatrix4(b.invMat);
+              const c = b.center, h = b.half, hx = h.x + sk, hy = h.y + sk, hz = h.z + sk;
+              const dx = _obbLoc.x - c.x, dy = _obbLoc.y - c.y, dz = _obbLoc.z - c.z;
+              const px = hx - Math.abs(dx), py = hy - Math.abs(dy), pz = hz - Math.abs(dz);
+              if (px > 0 && py > 0 && pz > 0) {
+                const yBias = b.yBias ?? 99;
+                if (px <= pz && px <= py + yBias) _obbLoc.x = c.x + (dx >= 0 ? hx : -hx);
+                else if (pz <= py + yBias) _obbLoc.z = c.z + (dz >= 0 ? hz : -hz);
+                else _obbLoc.y = c.y + (dy >= 0 ? hy : -hy);
+                p.copy(_obbLoc).applyMatrix4(b.mat);
+                if (p.y < fl) p.y = fl;
+              }
+            }
+          }
+        };
+
+        const pushMid = (ia, ib, ic, id) => {
+          const quad = ic >= 0, pa = this.pts[ia], pb = this.pts[ib];
+          if (quad) {
+            const pc = this.pts[ic], pd = this.pts[id];
+            _midTmp.set((pa.x + pb.x + pc.x + pd.x) * 0.25, (pa.y + pb.y + pc.y + pd.y) * 0.25, (pa.z + pb.z + pc.z + pd.z) * 0.25);
+          } else {
+            _midTmp.set((pa.x + pb.x) * 0.5, (pa.y + pb.y) * 0.5, (pa.z + pb.z) * 0.5);
+          }
+          let free = (ia >= cols ? 1 : 0) + (ib >= cols ? 1 : 0);
+          if (quad) free += (ic >= cols ? 1 : 0) + (id >= cols ? 1 : 0);
+          if (free === 0) return;
+          _midBefore.copy(_midTmp);
+          collidePoint(_midTmp, -1e9);
+          _midDelta.subVectors(_midTmp, _midBefore);
+          if (_midDelta.lengthSq() < 1e-10) return;
+          _midDelta.multiplyScalar(((quad ? 4 : 2) / free) * 0.78);
+          if (ia >= cols) pa.add(_midDelta); if (ib >= cols) pb.add(_midDelta);
+          if (quad) { if (ic >= cols) this.pts[ic].add(_midDelta); if (id >= cols) this.pts[id].add(_midDelta); }
+        };
+
+        const maxC = this.closedLoop ? cols : cols - 1;
+        const pushOutCollisions = () => {
+          const n = this.pts.length;
+          for (let i = cols; i < n; i++) {
+            const p = this.pts[i], fl = floorAt(p.x, p.z) + 0.018;
+            collidePoint(p, fl);
+            if (p.y < fl) { p.y = fl; this.old[i].y = p.y; this.old[i].x += (p.x - this.old[i].x) * 0.25; this.old[i].z += (p.z - this.old[i].z) * 0.25; }
+          }
+          for (let r = 0; r < this.rows - 1; r++) for (let c = 0; c < cols; c++) pushMid(r * cols + c, (r + 1) * cols + c, -1, -1);
+          for (let r = 1; r < this.rows; r++) for (let c = 0; c < maxC; c++) pushMid(r * cols + c, r * cols + ((c + 1) % cols), -1, -1);
+          for (let r = 0; r < this.rows - 1; r++) for (let c = 0; c < maxC; c++) { const c1 = (c + 1) % cols; pushMid(r * cols + c, r * cols + c1, (r + 1) * cols + c, (r + 1) * cols + c1); }
+          for (let i = cols; i < n; i++) collidePoint(this.pts[i], floorAt(this.pts[i].x, this.pts[i].z) + 0.018);
+        };
+
+        if (!this.init || pin0W.distanceTo(this.pts[0]) > 1.8) {
+          for (let i = 0; i < this.pts.length; i++) {
+            const p = this.anchorBone.localToWorld(this.restLocal[i].clone());
+            const fl = floorAt(p.x, p.z) + 0.018;
+            if (p.y < fl) p.y = fl;
+            this.pts[i].copy(p); this.old[i].copy(p);
+          }
+          this._rememberSpheres(collisionSpheres); this._syncSpheres(collisionSpheres, 1); pushOutCollisions();
+          for (let i = 0; i < this.pts.length; i++) this.old[i].copy(this.pts[i]);
+          this.init = true; return;
+        }
+
+        const sub = 3, iters = 6, h = dt / sub, gStep = -9.81 * h * h, drag = Math.exp(-this.damping * h);
+        const invH = 1 / Math.max(1e-4, h), maxS = this.maxStretch, el = this.elasticity, maxMove = this.maxMove, maxSpeed = this.maxSpeed;
+
+        for (let s = 0; s < sub; s++) {
+          this.time += h; this._syncSpheres(collisionSpheres, (s + 1) / sub);
+          for (let c = 0; c < cols; c++) { this.pts[c].copy(this._pinW[c]); this.old[c].copy(this._pinW[c]); }
+          for (let i = cols; i < this.pts.length; i++) {
+            const p = this.pts[i], o = this.old[i];
+            let vx = (p.x - o.x) * drag, vy = (p.y - o.y) * drag, vz = (p.z - o.z) * drag;
+            const vl = Math.hypot(vx, vy, vz), speed = Math.min(vl * invH, maxSpeed), maxTravel = Math.min(maxMove, maxSpeed * h);
+            if (vl > maxTravel) { const k = maxTravel / vl; vx *= k; vy *= k; vz *= k; }
+            const moveFactor = clamp((speed - 0.22) * 0.14, 0, 0.45);
+            const col = i % cols, row = Math.floor(i / cols), rowFactor = row / Math.max(1, this.rows - 1);
+            const waveX = Math.sin(this.time * 8.5 + col * 0.75 + row * 0.55) * this.flutter * moveFactor * rowFactor * h * h;
+            const waveZ = Math.cos(this.time * 7.2 + col * 0.65 + row * 0.45) * this.flutter * moveFactor * rowFactor * h * h;
+            const airLift = moveFactor * rowFactor * 0.4 * this.liftScale * h * h;
+            o.copy(p); p.x += vx + waveX; p.y += vy + gStep + airLift; p.z += vz + waveZ;
+          }
+          if (this._hasTether && this.tetherScale > 0) {
+            const tk = this._tetherK, ts = this.tetherScale;
+            for (let i = cols; i < this.pts.length; i++) {
+              const k = Math.min(0.85, tk[i] * ts); if (k <= 0) continue;
+              const p = this.pts[i], o = this.old[i], g = this._tgtW[i];
+              const dx = (g.x - p.x) * k, dy = (g.y - p.y) * k, dz = (g.z - p.z) * k;
+              p.x += dx; p.y += dy; p.z += dz; o.x += dx * 0.85; o.y += dy * 0.85; o.z += dz * 0.85;
+            }
+          }
+          for (let it = 0; it < iters; it++) {
+            for (let c = 0; c < cols; c++) this.pts[c].copy(this._pinW[c]);
+            for (const con of this.constraints) {
+              if (con.b < cols) continue;
+              const pa = this.pts[con.a], pb = this.pts[con.b];
+              const dx = pb.x - pa.x, dy = pb.y - pa.y, dz = pb.z - pa.z, len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+              if (len < 1e-5) continue;
+              const ratio = len / Math.max(1e-4, con.d);
+              let target = con.d, stiff;
+              if (len >= con.d) {
+                if (ratio > maxS) { target = con.d * maxS; stiff = 1; }
+                else { stiff = con.stretch; if (con.elastic) { const t = Math.min(1, (ratio - 1) / (maxS - 1)); stiff *= 1 - el * (1 - t * t); } }
+              } else { stiff = con.compress; if (con.minRatio > 0 && ratio < con.minRatio) stiff = 0.45; }
+              if (stiff <= 0) continue;
+              const diff = ((len - target) / len) * stiff;
+              if (con.a < cols) pb.set(pb.x - dx * diff, pb.y - dy * diff, pb.z - dz * diff);
+              else { const hd = diff * 0.5; pa.set(pa.x + dx * hd, pa.y + dy * hd, pa.z + dz * hd); pb.set(pb.x - dx * hd, pb.y - dy * hd, pb.z - dz * hd); }
+            }
+            if (it & 1) pushOutCollisions();
+          }
+        }
+        this._rememberSpheres(collisionSpheres);
+      }
+
+      syncVisuals() {
+        this.root.updateMatrixWorld(true);
+        const loc = V3();
+        for (let i = 0; i < this.pts.length; i++) { loc.copy(this.pts[i]); this.root.worldToLocal(loc); this.posAttr.setXYZ(i, loc.x, loc.y, loc.z); }
+        this.posAttr.needsUpdate = true; this.geo.computeVertexNormals();
+      }
+    }
+
+    // =========================================================================
+    // UnifiedVerletPants (กางเกงชิ้นเดียวต่อเนื่อง)
+    // =========================================================================
+    class UnifiedVerletPants {
+      constructor({ joints, prof, mat, root, parentGroup, style = 'cargo', baseHex = null, trimHex = 0x0f172a, renderOrder = 2 }) {
+        this.joints = joints; this.prof = prof; this.root = root; this.clothRole = 'pants';
+        this.isShort = style === 'short';
+        this.loose = style === 'cargo' ? 0.015 : style === 'short' ? 0.009 : 0.0;
+        this.skin = 0.016 + this.loose * 0.3;
+        this.tetherScale = 1.0; this.init = false;
+        this._prevHipsInv = new THREE.Matrix4(); this._hipsDelta = new THREE.Matrix4(); this._hipsReady = false;
+
+        const WCOLS = 20, WROWS = 4, LCOLS = 16, LROWS = this.isShort ? 4 : 10, loose = this.loose;
+        const restLocal = [], boneOwner = [], lowerBlend = [], tetherK = [], colMask = [], vertColor = [];
+        const baseCol = new THREE.Color(baseHex ?? (style === 'cargo' ? 0x334155 : 0x1e293b)), trimCol = new THREE.Color(trimHex);
+        const superPt = (a, rx, rz, p = 0.60) => {
+          const sx = Math.sin(a), cz = Math.cos(a);
+          return [Math.sign(sx) * Math.pow(Math.abs(sx), p) * rx, Math.sign(cz) * Math.pow(Math.abs(cz), p) * rz];
+        };
+
+        const vWaist = (r, c) => r * WCOLS + ((c % WCOLS + WCOLS) % WCOLS);
+        for (let r = 0; r < WROWS; r++) {
+          const t = r / (WROWS - 1), y = 0.092 - t * 0.138;
+          const rx = prof.pelvisW * 0.52 + 0.022 + loose * 0.5 + (prof.gender === 'female' ? Math.sin(t * Math.PI) * 0.022 : 0);
+          const rz = prof.pelvisD * 0.52 + 0.022 + loose * 0.5;
+          for (let c = 0; c < WCOLS; c++) {
+            const a = (c / WCOLS) * Math.PI * 2, [x, z] = superPt(a, rx, rz, r === 0 ? 0.74 : 0.58);
+            restLocal.push(V3(x, y, z)); boneOwner.push('hips'); lowerBlend.push(0);
+            tetherK.push(r === 0 ? 1.0 : 0.45 - t * 0.10); colMask.push(0);
+            const col = baseCol.clone().multiplyScalar(c % 2 === 0 ? 0.95 : 1.0); if (r === 0) col.copy(trimCol);
+            vertColor.push(col);
+          }
+        }
+
+        const crotchStart = restLocal.length;
+        const crotchZs = [-0.082, -0.042, 0.0, 0.042, 0.082], crotchYs = [-0.068, -0.072, -0.074, -0.072, -0.068];
+        for (let i = 0; i < 5; i++) {
+          restLocal.push(V3(0, crotchYs[i], crotchZs[i])); boneOwner.push('hips'); lowerBlend.push(0);
+          tetherK.push(0.55); colMask.push(0); vertColor.push(baseCol.clone().multiplyScalar(0.88));
+        }
+
+        const ringR0 = [vWaist(3, 0), vWaist(3, 1), vWaist(3, 2), vWaist(3, 3), vWaist(3, 4), vWaist(3, 5),
+                        vWaist(3, 6), vWaist(3, 7), vWaist(3, 8), vWaist(3, 9), vWaist(3, 10),
+                        crotchStart, crotchStart + 1, crotchStart + 2, crotchStart + 3, crotchStart + 4];
+        const ringL0 = [vWaist(3, 10), vWaist(3, 11), vWaist(3, 12), vWaist(3, 13), vWaist(3, 14), vWaist(3, 15),
+                        vWaist(3, 16), vWaist(3, 17), vWaist(3, 18), vWaist(3, 19), vWaist(3, 0),
+                        crotchStart + 4, crotchStart + 3, crotchStart + 2, crotchStart + 1, crotchStart];
+
+        const ringR = [ringR0], ringL = [ringL0], restLegLower = new Map();
+        root.updateMatrixWorld(true);
+        joints.hipR.updateWorldMatrix(true, false); joints.kneeR.updateWorldMatrix(true, false);
+        joints.hipL.updateWorldMatrix(true, false); joints.kneeL.updateWorldMatrix(true, false);
+        const toKneeR = new THREE.Matrix4().copy(joints.kneeR.matrixWorld).invert().multiply(joints.hipR.matrixWorld);
+        const toKneeL = new THREE.Matrix4().copy(joints.kneeL.matrixWorld).invert().multiply(joints.hipL.matrixWorld);
+
+        const buildLegRows = (side, rings) => {
+          const isR = side === 'R', toKnee = isR ? toKneeR : toKneeL;
+          for (let lr = 1; lr <= LROWS; lr++) {
+            const rowIds = []; let y, rad;
+            if (this.isShort) { const k = lr / LROWS; y = -0.055 - k * (prof.thighL * 0.48); rad = prof.thighR * (1 - 0.10 * k) + 0.015 + loose * (1 + 0.35 * k); }
+            else if (lr <= 4) { const k = lr / 4; y = -0.055 - k * (prof.thighL - 0.068); rad = prof.thighR * (1 - 0.14 * k) + 0.014 + loose; }
+            else if (lr === 5) { y = -prof.thighL; rad = prof.shinR * 1.18 + 0.017 + loose; }
+            else { const k = (lr - 5) / (LROWS - 5); y = -prof.thighL - k * (prof.shinL - 0.032); rad = prof.shinR * (1.02 - 0.16 * k) + 0.014 + loose * (1 + 0.55 * k); }
+            for (let k = 0; k < LCOLS; k++) {
+              const ang = isR ? (k <= 10 ? (k / 10) * Math.PI : Math.PI + ((k - 10) / 6) * Math.PI) : (k <= 10 ? Math.PI + (k / 10) * Math.PI : ((k - 10) / 6) * Math.PI);
+              const pt = V3(Math.sin(ang) * rad, y, Math.cos(ang) * rad), idx = restLocal.length;
+              restLocal.push(pt); boneOwner.push(side);
+              const lb = this.isShort ? 0 : clamp((lr - 4) / 3, 0, 1); lowerBlend.push(lb);
+              if (lb > 0) restLegLower.set(idx, pt.clone().applyMatrix4(toKnee));
+              const tFrac = lr / LROWS;
+              tetherK.push(this.isShort ? 0.34 * (1 - tFrac) + 0.14 : (loose > 0 ? 0.36 - tFrac * 0.20 : 0.40 - tFrac * 0.06));
+              colMask.push(isR ? 1 : 2);
+              const col = baseCol.clone().multiplyScalar(k % 2 === 0 ? 0.94 : 1.0); if (lr === LROWS) col.copy(trimCol);
+              vertColor.push(col); rowIds.push(idx);
+            }
+            rings.push(rowIds);
+          }
+        };
+        buildLegRows('R', ringR); buildLegRows('L', ringL);
+
+        this.restLocal = restLocal; this.boneOwner = boneOwner; this.lowerBlend = lowerBlend;
+        this.restLegLower = restLegLower; this.tetherK = tetherK; this.colMask = colMask;
+        this.pinnedCount = WCOLS;
+
+        const totalPts = restLocal.length;
+        this.pts = Array.from({ length: totalPts }, () => V3());
+        this.old = Array.from({ length: totalPts }, () => V3());
+        this.tgtW = Array.from({ length: totalPts }, () => V3());
+
+        const indices = [], edgeSet = new Set(), edges = [], constraints = [];
+        const addEdge = (a, b, stretch, compress, elastic = true) => {
+          const lo = Math.min(a, b), hi = Math.max(a, b), key = lo * 2048 + hi;
+          if (edgeSet.has(key)) return; edgeSet.add(key);
+          const d = this._restToWorldAtInit(a).distanceTo(this._restToWorldAtInit(b));
+          if (d < 1e-4) return;
+          constraints.push({ a, b, d, stretch, compress, elastic }); edges.push([a, b]);
+        };
+        const addQuad = (a, b, c0, d, stV = 0.90, cmV = 0.24, stH = 0.80, cmH = 0.26) => {
+          indices.push(a, c0, b, b, c0, d);
+          addEdge(a, c0, stV, cmV, true); addEdge(b, d, stV, cmV, true);
+          addEdge(a, b, stH, cmH, true); addEdge(c0, d, stH, cmH, true);
+          addEdge(a, d, 0.26, 0.04, false); addEdge(b, c0, 0.26, 0.04, false);
+        };
+        for (let r = 0; r < WROWS - 1; r++) for (let c = 0; c < WCOLS; c++) { const c1 = (c + 1) % WCOLS; addQuad(vWaist(r, c), vWaist(r, c1), vWaist(r + 1, c), vWaist(r + 1, c1), 0.90, 0.55, 0.82, 0.30); }
+        for (const rings of [ringR, ringL]) for (let lr = 0; lr < rings.length - 1; lr++) for (let k = 0; k < LCOLS; k++) { const k1 = (k + 1) % LCOLS; addQuad(rings[lr][k], rings[lr][k1], rings[lr + 1][k], rings[lr + 1][k1], 0.90, 0.22, 0.80, 0.26); }
+        for (const rings of [ringR, ringL]) for (let lr = 0; lr < rings.length - 2; lr++) for (let k = 0; k < LCOLS; k++) addEdge(rings[lr][k], rings[lr + 2][k], 0.05, 0.03, false);
+
+        this.edges = edges; this.constraints = constraints;
+        this.posAttr = new THREE.BufferAttribute(new Float32Array(totalPts * 3), 3);
+        this.geo = new THREE.BufferGeometry();
+        this.geo.setAttribute('position', this.posAttr);
+        const colArr = new Float32Array(totalPts * 3);
+        for (let i = 0; i < totalPts; i++) { colArr[i * 3] = vertColor[i].r; colArr[i * 3 + 1] = vertColor[i].g; colArr[i * 3 + 2] = vertColor[i].b; }
+        this.geo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
+        this.geo.setIndex(indices);
+        this.mesh = new THREE.Mesh(this.geo, mat);
+        this.mesh.castShadow = true; this.mesh.receiveShadow = true; this.mesh.frustumCulled = false;
+        this.mesh.renderOrder = renderOrder; parentGroup.add(this.mesh);
+      }
+
+      _restToWorldAtInit(i) {
+        const own = this.boneOwner[i], bone = own === 'hips' ? this.joints.hips : own === 'R' ? this.joints.hipR : this.joints.hipL;
+        return this.restLocal[i].clone().applyMatrix4(bone.matrixWorld);
+      }
+      addImpulse(ix, iy, iz) { for (let i = this.pinnedCount; i < this.pts.length; i++) { this.old[i].x -= ix * 0.010; this.old[i].y -= iy * 0.010; this.old[i].z -= iz * 0.010; } }
+
+      step(dt, spheres = [], floorY = 0, bodyOBBs = []) {
+        const j = this.joints;
+        j.hips.updateWorldMatrix(true, false); j.hipR.updateWorldMatrix(true, false); j.hipL.updateWorldMatrix(true, false);
+        j.kneeR.updateWorldMatrix(true, false); j.kneeL.updateWorldMatrix(true, false);
+        const mwHips = j.hips.matrixWorld, mwHR = j.hipR.matrixWorld, mwHL = j.hipL.matrixWorld, mwKR = j.kneeR.matrixWorld, mwKL = j.kneeL.matrixWorld;
+
+        if (this.init && this._hipsReady) {
+          this._hipsDelta.multiplyMatrices(mwHips, this._prevHipsInv);
+          for (let i = 0; i < this.pts.length; i++) { this.pts[i].applyMatrix4(this._hipsDelta); this.old[i].applyMatrix4(this._hipsDelta); }
+        }
+        this._prevHipsInv.copy(mwHips).invert(); this._hipsReady = true;
+
+        const tmpV = V3();
+        for (let i = 0; i < this.pts.length; i++) {
+          const own = this.boneOwner[i];
+          if (own === 'hips') this.tgtW[i].copy(this.restLocal[i]).applyMatrix4(mwHips);
+          else {
+            const mh = own === 'R' ? mwHR : mwHL, mk = own === 'R' ? mwKR : mwKL;
+            this.tgtW[i].copy(this.restLocal[i]).applyMatrix4(mh);
+            const lb = this.lowerBlend[i];
+            if (lb > 0) { tmpV.copy(this.restLegLower.get(i)).applyMatrix4(mk); this.tgtW[i].lerp(tmpV, lb); }
+          }
+        }
+
+        const sWaist = [], sLegR = [], sLegL = [], hipsOBB = bodyOBBs.find((b) => b.tag === 'hips');
+        for (const sp of spheres) {
+          if (sp.tag === 'tightPelvis' || sp.tag === 'tightWaist') sWaist.push(sp);
+          else if (sp.tag === 'legR') sLegR.push(sp);
+          else if (sp.tag === 'legL') sLegL.push(sp);
+        }
+        const sk = this.skin;
+        const collidePointMask = (p, mask, fl) => {
+          const list = mask === 0 ? sWaist : mask === 1 ? sLegR : sLegL;
+          for (let k = 0; k < list.length; k++) {
+            const sp = list[k], c = sp.c, r = sp.r + sk, dx = p.x - c.x, dy = p.y - c.y, dz = p.z - c.z, d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 >= r * r) continue;
+            const d = Math.sqrt(d2);
+            if (d > 1e-5) { const k2 = r / d; p.set(c.x + dx * k2, c.y + dy * k2, c.z + dz * k2); } else p.set(c.x, c.y + r, c.z);
+          }
+          if (mask === 0 && hipsOBB) {
+            _obbLoc.copy(p).applyMatrix4(hipsOBB.invMat);
+            const c = hipsOBB.center, h = hipsOBB.half, hx = h.x + sk, hy = h.y + sk, hz = h.z + sk;
+            const dx = _obbLoc.x - c.x, dy = _obbLoc.y - c.y, dz = _obbLoc.z - c.z;
+            const px = hx - Math.abs(dx), py = hy - Math.abs(dy), pz = hz - Math.abs(dz);
+            if (px > 0 && py > 0 && pz > 0) {
+              if (px <= pz) _obbLoc.x = c.x + (dx >= 0 ? hx : -hx); else _obbLoc.z = c.z + (dz >= 0 ? hz : -hz);
+              p.copy(_obbLoc).applyMatrix4(hipsOBB.mat);
+            }
+          }
+          if (p.y < fl) p.y = fl;
+        };
+
+        const pushCollisions = () => {
+          const flBase = floorY + 0.018;
+          for (let i = this.pinnedCount; i < this.pts.length; i++) {
+            const p = this.pts[i]; collidePointMask(p, this.colMask[i], flBase);
+            if (p.y <= flBase) { this.old[i].y = p.y; this.old[i].x += (p.x - this.old[i].x) * 0.25; this.old[i].z += (p.z - this.old[i].z) * 0.25; }
+          }
+          for (const [ia, ib] of this.edges) {
+            const fa = ia >= this.pinnedCount ? 1 : 0, fb = ib >= this.pinnedCount ? 1 : 0, free = fa + fb;
+            if (!free) continue;
+            const pa = this.pts[ia], pb = this.pts[ib];
+            _midTmp.set((pa.x + pb.x) * 0.5, (pa.y + pb.y) * 0.5, (pa.z + pb.z) * 0.5); _midBefore.copy(_midTmp);
+            collidePointMask(_midTmp, Math.max(this.colMask[ia], this.colMask[ib]), -1e9);
+            _midDelta.subVectors(_midTmp, _midBefore);
+            if (_midDelta.lengthSq() > 1e-10) { _midDelta.multiplyScalar((2 / free) * 0.78); if (fa) pa.add(_midDelta); if (fb) pb.add(_midDelta); }
+          }
+          for (let i = this.pinnedCount; i < this.pts.length; i++) collidePointMask(this.pts[i], this.colMask[i], flBase);
+        };
+
+        if (!this.init || this.tgtW[0].distanceTo(this.pts[0]) > 1.8) {
+          for (let i = 0; i < this.pts.length; i++) { this.pts[i].copy(this.tgtW[i]); this.old[i].copy(this.tgtW[i]); }
+          pushCollisions(); for (let i = 0; i < this.pts.length; i++) this.old[i].copy(this.pts[i]);
+          this.init = true; return;
+        }
+
+        const sub = 3, iters = 6, h = dt / sub, gStep = -9.81 * h * h, drag = Math.exp(-2.8 * h), maxS = 1.55, el = 0.85;
+        for (let s = 0; s < sub; s++) {
+          for (let c = 0; c < this.pinnedCount; c++) { this.pts[c].copy(this.tgtW[c]); this.old[c].copy(this.tgtW[c]); }
+          for (let i = this.pinnedCount; i < this.pts.length; i++) {
+            const p = this.pts[i], o = this.old[i];
+            let vx = (p.x - o.x) * drag, vy = (p.y - o.y) * drag, vz = (p.z - o.z) * drag;
+            const vl = Math.hypot(vx, vy, vz); if (vl > 0.08) { const k = 0.08 / vl; vx *= k; vy *= k; vz *= k; }
+            o.copy(p); p.x += vx; p.y += vy + gStep; p.z += vz;
+          }
+          if (this.tetherScale > 0) {
+            for (let i = this.pinnedCount; i < this.pts.length; i++) {
+              const k = Math.min(0.85, this.tetherK[i] * this.tetherScale); if (k <= 0) continue;
+              const p = this.pts[i], o = this.old[i], g = this.tgtW[i];
+              const dx = (g.x - p.x) * k, dy = (g.y - p.y) * k, dz = (g.z - p.z) * k;
+              p.x += dx; p.y += dy; p.z += dz; o.x += dx * 0.85; o.y += dy * 0.85; o.z += dz * 0.85;
+            }
+          }
+          for (let it = 0; it < iters; it++) {
+            for (let c = 0; c < this.pinnedCount; c++) this.pts[c].copy(this.tgtW[c]);
+            for (const con of this.constraints) {
+              if (con.b < this.pinnedCount) continue;
+              const pa = this.pts[con.a], pb = this.pts[con.b];
+              const dx = pb.x - pa.x, dy = pb.y - pa.y, dz = pb.z - pa.z, len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+              if (len < 1e-5) continue;
+              const ratio = len / Math.max(1e-4, con.d); let target = con.d, stiff;
+              if (len >= con.d) { if (ratio > maxS) { target = con.d * maxS; stiff = 1; } else { stiff = con.stretch; if (con.elastic) { const t = Math.min(1, (ratio - 1) / (maxS - 1)); stiff *= 1 - el * (1 - t * t); } } }
+              else stiff = con.compress;
+              const diff = ((len - target) / len) * stiff;
+              if (con.a < this.pinnedCount) pb.set(pb.x - dx * diff, pb.y - dy * diff, pb.z - dz * diff);
+              else { const hd = diff * 0.5; pa.set(pa.x + dx * hd, pa.y + dy * hd, pa.z + dz * hd); pb.set(pb.x - dx * hd, pb.y - dy * hd, pb.z - dz * hd); }
+            }
+            if (it & 1) pushCollisions();
+          }
+        }
+      }
+      syncVisuals() {
+        this.root.updateMatrixWorld(true);
+        const loc = V3();
+        for (let i = 0; i < this.pts.length; i++) { loc.copy(this.pts[i]); this.root.worldToLocal(loc); this.posAttr.setXYZ(i, loc.x, loc.y, loc.z); }
+        this.posAttr.needsUpdate = true; this.geo.computeVertexNormals();
+      }
+    }
+
+    // =========================================================================
+    // Body Collision Data: Spheres + Torso OBBs + Arm/Forearm/Hand OBBs!
+    // =========================================================================
+    function buildBodyCollisionData(j, prof) {
+      const rBot = prof.pelvisW * 0.47, rTop = prof.waistW * 0.49;
+      const spheres = [
+        { c: j.head.localToWorld(V3(0, 0.13, 0.01)), r: 0.160, tag: 'head' },
+        { c: j.chest.localToWorld(V3(0, prof.chestH * 0.78, 0.02)), r: 0.165, tag: 'torso' },
+        { c: j.chest.localToWorld(V3(0, prof.chestH * 0.45, 0.02)), r: 0.162, tag: 'torso' },
+        { c: j.chest.localToWorld(V3(0, prof.chestH * 0.15, 0.02)), r: 0.152, tag: 'torso' },
+        { c: j.waist.localToWorld(V3(0, prof.waistH * 0.50, 0.01)), r: 0.148, tag: 'waist' },
+        { c: j.hips.localToWorld(V3(0, 0.01, -0.02)), r: 0.168, tag: 'pelvis' },
+        { c: j.hips.localToWorld(V3(0, 0.01, 0.04)), r: 0.175, tag: 'pelvis' },
+        { c: j.hips.localToWorld(V3(-prof.pelvisW * 0.25, 0.01, 0.02)), r: prof.gender === 'female' ? 0.155 : 0.145, tag: 'pelvis' },
+        { c: j.hips.localToWorld(V3(prof.pelvisW * 0.25, 0.01, 0.02)), r: prof.gender === 'female' ? 0.155 : 0.145, tag: 'pelvis' },
+        { c: j.hipL.localToWorld(V3(0, -prof.thighL * 0.22, 0)), r: prof.thighR + 0.044, tag: 'leg' },
+        { c: j.hipL.localToWorld(V3(0, -prof.thighL * 0.52, 0)), r: prof.thighR + 0.040, tag: 'leg' },
+        { c: j.hipL.localToWorld(V3(0, -prof.thighL * 0.80, 0)), r: prof.thighR + 0.036, tag: 'leg' },
+        { c: j.kneeL.localToWorld(V3(0, 0, -0.02)), r: prof.shinR * 1.35 + 0.042, tag: 'leg' },
+        { c: j.kneeL.localToWorld(V3(0, -prof.shinL * 0.35, 0)), r: prof.shinR + 0.038, tag: 'leg' },
+        { c: j.footL.localToWorld(V3(0, -0.04, -0.04)), r: 0.095, tag: 'foot' },
+        { c: j.hipR.localToWorld(V3(0, -prof.thighL * 0.22, 0)), r: prof.thighR + 0.044, tag: 'leg' },
+        { c: j.hipR.localToWorld(V3(0, -prof.thighL * 0.52, 0)), r: prof.thighR + 0.040, tag: 'leg' },
+        { c: j.hipR.localToWorld(V3(0, -prof.thighL * 0.80, 0)), r: prof.thighR + 0.036, tag: 'leg' },
+        { c: j.kneeR.localToWorld(V3(0, 0, -0.02)), r: prof.shinR * 1.35 + 0.042, tag: 'leg' },
+        { c: j.kneeR.localToWorld(V3(0, -prof.shinL * 0.35, 0)), r: prof.shinR + 0.038, tag: 'leg' },
+        { c: j.footR.localToWorld(V3(0, -0.04, -0.04)), r: 0.095, tag: 'foot' },
+        { c: j.waist.localToWorld(V3(0, prof.waistH * 0.12, 0)), r: rBot * 0.94 + rTop * 0.06, tag: 'tightWaist' },
+        { c: j.waist.localToWorld(V3(0, prof.waistH * 0.38, 0)), r: rBot * 0.65 + rTop * 0.35, tag: 'tightWaist' },
+        { c: j.waist.localToWorld(V3(0, prof.waistH * 0.64, 0)), r: rBot * 0.35 + rTop * 0.65, tag: 'tightWaist' },
+        { c: j.waist.localToWorld(V3(0, prof.waistH * 0.88, 0)), r: rBot * 0.12 + rTop * 0.88, tag: 'tightWaist' }
+      ];
+      for (const side of ['L', 'R']) {
+        const tag = side === 'L' ? 'armL' : 'armR', sh = j['shoulder' + side], el = j['elbow' + side];
+        spheres.push(
+          { c: sh.localToWorld(V3(0, 0, 0)), r: prof.upperArmR * 1.18, tag },
+          { c: sh.localToWorld(V3(0, -prof.armL1 * 0.28, 0)), r: prof.upperArmR, tag },
+          { c: sh.localToWorld(V3(0, -prof.armL1 * 0.56, 0)), r: prof.upperArmR * 0.94, tag },
+          { c: sh.localToWorld(V3(0, -prof.armL1 * 0.84, 0)), r: prof.upperArmR * 0.90, tag },
+          { c: el.localToWorld(V3(0, 0, 0)), r: prof.forearmR * 1.12, tag },
+          { c: el.localToWorld(V3(0, -prof.armL2 * 0.28, 0)), r: prof.forearmR, tag },
+          { c: el.localToWorld(V3(0, -prof.armL2 * 0.56, 0)), r: prof.forearmR * 0.92, tag },
+          { c: el.localToWorld(V3(0, -prof.armL2 * 0.84, 0)), r: prof.forearmR * 0.86, tag }
+        );
+      }
+      for (const side of ['L', 'R']) {
+        const tag = side === 'L' ? 'legL' : 'legR', hp = j['hip' + side], kn = j['knee' + side];
+        spheres.push(
+          { c: hp.localToWorld(V3(0, 0, 0)), r: prof.thighR * 0.98, tag },
+          { c: hp.localToWorld(V3(0, -prof.thighL * 0.24, 0)), r: prof.thighR * 0.96, tag },
+          { c: hp.localToWorld(V3(0, -prof.thighL * 0.50, 0)), r: prof.thighR * 0.92, tag },
+          { c: hp.localToWorld(V3(0, -prof.thighL * 0.76, 0)), r: prof.thighR * 0.87, tag },
+          { c: hp.localToWorld(V3(0, -prof.thighL * 0.93, 0)), r: prof.thighR * 0.84, tag },
+          { c: kn.localToWorld(V3(0, 0, 0)), r: prof.shinR * 1.16, tag },
+          { c: kn.localToWorld(V3(0, 0, -prof.shinR * 0.42)), r: prof.shinR * 0.95, tag },
+          { c: kn.localToWorld(V3(0, -prof.shinL * 0.24, 0)), r: prof.shinR * 0.96, tag },
+          { c: kn.localToWorld(V3(0, -prof.shinL * 0.50, 0)), r: prof.shinR * 0.90, tag },
+          { c: kn.localToWorld(V3(0, -prof.shinL * 0.76, 0)), r: prof.shinR * 0.84, tag },
+          { c: kn.localToWorld(V3(0, -prof.shinL * 0.94, 0)), r: prof.shinR * 0.80, tag }
+        );
+      }
+      if (prof.gender === 'female') {
+        spheres.push({ c: j.hips.localToWorld(V3(-0.095, 0, 0.02)), r: 0.116, tag: 'tightPelvis' }, { c: j.hips.localToWorld(V3(0.095, 0, 0.02)), r: 0.116, tag: 'tightPelvis' });
+      }
+      if (j.bustL && j.bustR) {
+        spheres.push({ c: j.bustL.localToWorld(BUST_SQUASH_CENTER.clone()), r: 0.082, tag: 'bust' }, { c: j.bustR.localToWorld(BUST_SQUASH_CENTER.clone()), r: 0.082, tag: 'bust' });
+      }
+
+      // 1) Torso OBBs (chest, hips)
+      const boxes = [
+        { tag: 'chest', bone: j.chest, center: V3(0, prof.chestH * 0.5, 0), half: V3(prof.chestW * 0.5, prof.chestH * 0.5, prof.chestD * 0.5), yBias: 99, mat: j.chest.matrixWorld, invMat: new THREE.Matrix4().copy(j.chest.matrixWorld).invert() },
+        { tag: 'hips', bone: j.hips, center: V3(0, 0.02, 0), half: V3(prof.pelvisW * 0.5, prof.pelvisH * 0.5, prof.pelvisD * 0.5), yBias: 99, mat: j.hips.matrixWorld, invMat: new THREE.Matrix4().copy(j.hips.matrixWorld).invert() }
+      ];
+
+      // 2) Arm OBBs (upperArm, forearm, hand ทั้งซ้ายและขวา!)
+      for (const side of ['L', 'R']) {
+        const tag = side === 'L' ? 'armL' : 'armR';
+        const sh = j['shoulder' + side], el = j['elbow' + side], ha = j['hand' + side];
+        const curArmL1 = Math.max(0.05, Math.abs(el.position.y));
+        const curArmL2 = Math.max(0.05, Math.abs(ha.position.y));
+        boxes.push(
+          {
+            tag, isForearm: false, bone: sh,
+            center: V3(0, -curArmL1 * 0.5, 0),
+            half: V3(prof.upperArmR * 0.98, curArmL1 * 0.5, prof.upperArmR * 0.98),
+            yBias: 99,
+            mat: sh.matrixWorld, invMat: new THREE.Matrix4().copy(sh.matrixWorld).invert()
+          },
+          {
+            tag, isForearm: true, bone: el,
+            center: V3(0, -curArmL2 * 0.5, 0),
+            half: V3(prof.forearmR * 0.98, curArmL2 * 0.5, prof.forearmR * 0.98),
+            yBias: 99,
+            mat: el.matrixWorld, invMat: new THREE.Matrix4().copy(el.matrixWorld).invert()
+          },
+          {
+            tag, isForearm: true, bone: ha,
+            center: V3(0, -0.035, 0),
+            half: V3(0.036, 0.044, 0.034),
+            yBias: 0.0, // มือดันทุกแกนรวมแกน Y
+            mat: ha.matrixWorld, invMat: new THREE.Matrix4().copy(ha.matrixWorld).invert()
+          }
+        );
+      }
+
+      return { spheres, boxes };
+    }
+
+    function createSleeveSheet({ sideTag, shoulderBone, elbowBone, prof, mat, root, parentGroup, style = 'long', baseHex = 0x2563eb, trimHex = 0x1e3a8a, loose = 0.0, renderOrder = 1 }) {
+      const isLong = style === 'long', rows = isLong ? 11 : 6, cols = 16, capR = prof.upperArmR * 1.18;
+      const baseCol = new THREE.Color(baseHex), trimCol = new THREE.Color(trimHex);
+      return new VerletClothSheet({
+        anchorBone: shoulderBone, lowerBone: isLong ? elbowBone : null, lowerStart: 0.48,
+        cols, rows, closedLoop: true, mat, root, parentGroup, clothRole: 'sleeve', renderOrder,
+        restFn: (r, c, rs, cs) => {
+          const a = (c / cs) * Math.PI * 2; let y, rad;
+          if (r === 0) { y = capR + 0.014; rad = 0.022; }
+          else if (r === 1) { y = capR * 0.42; rad = capR + 0.015 + loose; }
+          else if (r === 2) { y = -0.010; rad = capR + 0.013 + loose; }
+          else if (!isLong) { const k = (r - 2) / (rs - 3); y = -0.010 - k * (prof.armL1 * 0.66); rad = prof.upperArmR * (1 - 0.08 * k) + 0.014 + loose * (1 + k * 0.4); }
+          else if (r <= 5) { const k = (r - 2) / 3; y = -0.010 - k * (prof.armL1 - 0.015); rad = prof.upperArmR * (1 - 0.06 * k) + 0.013 + loose; }
+          else if (r === 6) { y = -prof.armL1; rad = prof.forearmR * 1.12 + 0.015 + loose; }
+          else { const k = (r - 6) / (rs - 7); y = -prof.armL1 - k * (prof.armL2 - 0.032); rad = prof.forearmR * (1.02 - 0.14 * k) + 0.013 + loose * (1 + k * 0.35); }
+          return V3(Math.sin(a) * rad, y, Math.cos(a) * rad);
+        },
+        damping: 2.8, flutter: loose > 0 ? 0.10 : 0.04, liftScale: 0.0,
+        stretchV: 0.88, compressV: 0.28, stretchH: 0.82, compressH: 0.30, bendV: 0.05, bendH: 0.04, shearStretch: 0.25,
+        elasticity: 0.82, maxStretch: 1.45, skin: 0.012 + loose * 0.6,
+        collide: { [sideTag]: 1.0 },
+        collideBoxes: { [sideTag]: true }, // แขนเสื้อชนกับ Arm OBB ของข้างตัวเอง!
+        tether: isLong ? { top: 0.46, bottom: loose > 0 ? 0.20 : 0.34, curve: 0.9 } : { top: 0.46, bottom: 0.14, curve: 1.4 },
+        colorFn: (r, c, rs) => { const col = baseCol.clone(); col.multiplyScalar(c % 2 === 0 ? 0.94 : 1.0); if (r <= 1) col.lerp(trimCol, 0.35); if (r === rs - 1) col.copy(trimCol); return col; }
+      });
+    }
+
+    function createDemoCharacter({ gender = 'female', sleeveStyle = 'long', pantsStyle = 'cargo', outerOutfit = 'none', showArmor = true, bareBase = true }) {
+      const prof = CHARACTER_PROFILES[gender];
+      const root = new THREE.Group(); root.rotation.order = 'YXZ';
+
+      const skinMat = new THREE.MeshStandardMaterial({ color: gender === 'female' ? 0xe8beaa : 0xd9a98b, roughness: 0.66 });
+      const baseBodyMat = bareBase ? skinMat : new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.78 });
+      const darkGearMat = new THREE.MeshStandardMaterial({ color: 0x15181e, roughness: 0.55, metalness: 0.35 });
+      const armorMat = new THREE.MeshStandardMaterial({ color: 0x1e40af, roughness: 0.42, metalness: 0.25 });
+      const accentMat = new THREE.MeshStandardMaterial({ color: 0x93c5fd, roughness: 0.40, metalness: 0.35, side: THREE.DoubleSide });
+      const hairMat = new THREE.MeshStandardMaterial({ color: gender === 'female' ? 0x281812 : 0x1f1713, roughness: 0.80, side: THREE.DoubleSide });
+      const eyeWMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.3 });
+      const eyePMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.2 });
+      const lipMat = new THREE.MeshStandardMaterial({ color: 0xc46b68, roughness: 0.55 });
+
+      const mkClothMat = (factor) => new THREE.MeshStandardMaterial({
+        color: 0xffffff, roughness: 0.88, metalness: 0.02, side: THREE.DoubleSide, vertexColors: true,
+        polygonOffset: true, polygonOffsetFactor: factor, polygonOffsetUnits: factor
+      });
+      const bodysuitMat = mkClothMat(-1), pantsMat = mkClothMat(-2), skirtMat = mkClothMat(-3), coatMat = mkClothMat(-4);
+
+      const hips = new THREE.Group(); hips.position.set(0, prof.hipY, 0);
+      hips.add(makeMesh(new THREE.BoxGeometry(prof.pelvisW, prof.pelvisH, prof.pelvisD), baseBodyMat, 0, 0.02, 0));
+      if (gender === 'female') hips.add(makeMesh(new THREE.SphereGeometry(0.115, 10, 8), baseBodyMat, -0.095, 0, 0.02), makeMesh(new THREE.SphereGeometry(0.115, 10, 8), baseBodyMat, 0.095, 0, 0.02));
+      root.add(hips);
+
+      const waist = new THREE.Group(); waist.position.set(0, 0.08, 0);
+      waist.add(makeMesh(new THREE.CylinderGeometry(prof.waistW * 0.49, prof.pelvisW * 0.47, prof.waistH, 14), baseBodyMat, 0, prof.waistH * 0.5, 0));
+      hips.add(waist);
+
+      const chest = new THREE.Group(); chest.position.set(0, prof.waistH - 0.01, 0);
+      chest.add(makeMesh(new THREE.BoxGeometry(prof.chestW, prof.chestH, prof.chestD), baseBodyMat, 0, prof.chestH * 0.5, 0));
+      waist.add(chest);
+
+      let bustL = null, bustR = null, breastPhysics = null;
+      if (prof.hasBustPhysics) {
+        const mkBust = (side) => {
+          const pivot = new THREE.Group(); pivot.position.set(side * 0.086, prof.chestH * 0.62, -prof.chestD * 0.31);
+          const outer = new THREE.Mesh(new THREE.SphereGeometry(0.080, 18, 16), baseBodyMat); outer.scale.set(0.96, 0.88, 1.06); outer.castShadow = true;
+          const squash = new THREE.Group(); squash.position.copy(BUST_SQUASH_CENTER); squash.add(outer);
+          pivot.add(squash); chest.add(pivot); return pivot;
+        };
+        bustL = mkBust(-1); bustR = mkBust(1); breastPhysics = new BustPuddingPhysics();
+      }
+
+      const neck = new THREE.Group(); neck.position.set(0, prof.chestH, 0);
+      neck.add(makeMesh(new THREE.CylinderGeometry(0.056, 0.064, 0.11, 10), skinMat, 0, 0.055, 0)); chest.add(neck);
+
+      const head = new THREE.Group(); head.position.set(0, 0.10, 0);
+      const headRig = new THREE.Group(); headRig.scale.set(...prof.headScale);
+      headRig.add(
+        makeMesh(new THREE.BoxGeometry(0.24, 0.25, 0.25), skinMat, 0, 0.125, 0),
+        makeMesh(new THREE.BoxGeometry(0.044, 0.024, 0.02), eyeWMat, -0.055, 0.145, -0.126, false),
+        makeMesh(new THREE.BoxGeometry(0.044, 0.024, 0.02), eyeWMat, 0.055, 0.145, -0.126, false),
+        makeMesh(new THREE.BoxGeometry(0.022, 0.022, 0.022), eyePMat, -0.055, 0.145, -0.129, false),
+        makeMesh(new THREE.BoxGeometry(0.022, 0.022, 0.022), eyePMat, 0.055, 0.145, -0.129, false)
+      );
+      if (gender === 'female') {
+        const crown = makeMesh(new THREE.SphereGeometry(0.165, 16, 12), hairMat, 0, 0.228, 0.015); crown.scale.set(0.95, 0.56, 1.02);
+        headRig.add(crown, makeMesh(new THREE.BoxGeometry(0.045, 0.015, 0.02), lipMat, 0, 0.055, -0.126, false));
+      } else {
+        const topVol = makeMesh(new THREE.SphereGeometry(0.155, 14, 10), hairMat, 0, 0.23, 0.0); topVol.scale.set(0.94, 0.5, 1.05);
+        headRig.add(topVol);
+      }
+      head.add(headRig); neck.add(head);
+
+      const buildArm = (side) => {
+        const shoulder = new THREE.Group(); shoulder.position.set(side * prof.shoulderX, prof.chestH - 0.055, 0);
+        shoulder.add(makeMesh(new THREE.SphereGeometry(prof.upperArmR * 1.18, 10, 8), baseBodyMat, 0, 0, 0), makeMesh(new THREE.CylinderGeometry(prof.upperArmR, prof.upperArmR * 0.88, prof.armL1, 10), baseBodyMat, 0, -prof.armL1 * 0.5, 0));
+        const elbow = new THREE.Group(); elbow.position.set(0, -prof.armL1, 0);
+        elbow.add(makeMesh(new THREE.SphereGeometry(prof.forearmR * 1.12, 10, 8), skinMat, 0, 0, 0), makeMesh(new THREE.CylinderGeometry(prof.forearmR, prof.forearmR * 0.84, prof.armL2, 10), skinMat, 0, -prof.armL2 * 0.5, 0));
+        const hand = new THREE.Group(); hand.position.set(0, -prof.armL2, 0);
+        hand.add(makeMesh(new THREE.BoxGeometry(0.072, 0.088, 0.068), darkGearMat, 0, -0.035, 0));
+        elbow.add(hand); shoulder.add(elbow); chest.add(shoulder); return { shoulder, elbow, hand };
+      };
+      const armRigL = buildArm(-1), armRigR = buildArm(1);
+
+      const buildLeg = (side) => {
+        const hipJoint = new THREE.Group(); hipJoint.position.set(side * prof.hipX, -0.03, 0);
+        hipJoint.add(makeMesh(new THREE.SphereGeometry(prof.thighR * 0.96, 10, 8), baseBodyMat, 0, 0, 0), makeMesh(new THREE.CylinderGeometry(prof.thighR, prof.thighR * 0.82, prof.thighL, 10), baseBodyMat, 0, -prof.thighL * 0.5, 0));
+        const knee = new THREE.Group(); knee.position.set(0, -prof.thighL, 0);
+        knee.add(makeMesh(new THREE.SphereGeometry(prof.shinR * 1.12, 10, 8), baseBodyMat, 0, 0, 0), makeMesh(new THREE.CylinderGeometry(prof.shinR, prof.shinR * 0.78, prof.shinL, 10), baseBodyMat, 0, -prof.shinL * 0.5, 0));
+        const foot = new THREE.Group(); foot.position.set(0, -prof.shinL, 0);
+        foot.add(makeMesh(new THREE.BoxGeometry(0.115, prof.footH, 0.24), darkGearMat, 0, -prof.footH * 0.5, -0.045));
+        knee.add(foot); hipJoint.add(knee); hips.add(hipJoint); return { hipJoint, knee, foot };
+      };
+      const legRigL = buildLeg(-1), legRigR = buildLeg(1);
+
+      // ---- ขยายชุดเกราะให้ครอบทับเสื้อชั้นในทั้งหน้า-หลัง-ด้านข้าง-บ่า-เข็มขัด! ----
+      if (showArmor) {
+        const vestW = prof.chestW + 0.056; // กว้างกว่าเสื้อชั้นใน (chestW + 0.030) -> ครอบทั้งด้านข้าง!
+        const vestD = prof.chestD + 0.072; // ลึกกว่าเสื้อชั้นใน (chestD + 0.030)
+        const armorPlate = makeMesh(new THREE.BoxGeometry(vestW, prof.chestH * 0.68, vestD), armorMat, 0, prof.chestH * 0.54, 0.0);
+        const strapL = makeMesh(new THREE.BoxGeometry(0.068, 0.028, vestD * 0.92), armorMat, -prof.chestW * 0.34, prof.chestH + 0.024, 0.0);
+        const strapR = makeMesh(new THREE.BoxGeometry(0.068, 0.028, vestD * 0.92), armorMat, prof.chestW * 0.34, prof.chestH + 0.024, 0.0);
+        const chestBelt = makeMesh(new THREE.BoxGeometry(prof.chestW + 0.066, 0.068, prof.chestD + 0.084), darkGearMat, 0, prof.chestH * 0.22, 0.0);
+        const chestBadge = makeMesh(new THREE.BoxGeometry(prof.chestW * 0.44, 0.055, 0.026), accentMat, 0, prof.chestH * 0.72, -vestD * 0.52 - 0.004, false);
+        chest.add(armorPlate, strapL, strapR, chestBelt, chestBadge);
+
+        if (prof.hasBustPhysics) {
+          for (const pv of [bustL, bustR]) {
+            const cup = new THREE.Mesh(new THREE.SphereGeometry(0.095, 16, 14), armorMat);
+            cup.scale.set(1.06, 0.96, 1.12);
+            cup.position.copy(BUST_SQUASH_CENTER).add(V3(0, 0, -0.018));
+            cup.castShadow = true; pv.add(cup);
+          }
+        }
+        const beltW = prof.pelvisW + 0.112, beltD = prof.pelvisD + 0.112;
+        hips.add(
+          makeMesh(new THREE.BoxGeometry(beltW, 0.058, beltD), darkGearMat, 0, 0.068, 0),
+          makeMesh(new THREE.BoxGeometry(0.092, 0.060, 0.028), accentMat, 0, 0.068, -beltD * 0.52, false)
+        );
+        // เกราะหัวไหล่คลุมนอกแขนเสื้อ
+        if (sleeveStyle !== 'none') {
+          const padR = prof.upperArmR * 1.18 + 0.028;
+          armRigL.shoulder.add(makeMesh(new THREE.BoxGeometry(padR * 1.4, 0.10, padR * 1.8), armorMat, -0.015, 0.015, 0));
+          armRigR.shoulder.add(makeMesh(new THREE.BoxGeometry(padR * 1.4, 0.10, padR * 1.8), armorMat, 0.015, 0.015, 0));
+        }
+      }
+
+      const joints = {
+        hips, waist, chest, neck, head, bustL, bustR,
+        shoulderL: armRigL.shoulder, elbowL: armRigL.elbow, handL: armRigL.hand,
+        shoulderR: armRigR.shoulder, elbowR: armRigR.elbow, handR: armRigR.hand,
+        hipL: legRigL.hipJoint, kneeL: legRigL.knee, footL: legRigL.foot,
+        hipR: legRigR.hipJoint, kneeR: legRigR.knee, footR: legRigR.foot
+      };
+
+      const clothSheets = [], strandGroup = new THREE.Group();
+      root.add(strandGroup);
+
+      const suitBase = new THREE.Color(0x2563eb), suitDark = new THREE.Color(0x1e3a8a);
+      const superPt = (a, rx, rzF, rzB, p = 0.65) => {
+        const sx = Math.sin(a), cz = Math.cos(a);
+        return [Math.sign(sx) * Math.pow(Math.abs(sx), p) * rx, Math.sign(cz) * Math.pow(Math.abs(cz), p) * (cz < 0 ? rzF : rzB)];
+      };
+      const yShoulder = prof.chestH + 0.015, waistBaseR = prof.pelvisW * 0.47 + 0.022;
+      const bodysuitSheet = new VerletClothSheet({
+        anchorBone: chest, lowerBone: hips, lowerStart: 0.55,
+        cols: 32, rows: 12, closedLoop: true, mat: bodysuitMat, root, parentGroup: strandGroup, clothRole: 'bodysuit', renderOrder: 1,
+        restFn: (r, c, rows, cols) => {
+          const t = r / (rows - 1), a = (c / cols) * Math.PI * 2;
+          let y, rx, rzF, rzB, p = 0.72;
+          if (r === 0) { y = prof.chestH + 0.018; rx = 0.095; rzF = 0.090; rzB = 0.090; p = 0.92; }
+          else if (r === 1) { y = yShoulder; rx = prof.chestW * 0.50 + 0.016; rzF = prof.chestD * 0.50 + 0.016; rzB = rzF; p = 0.60; }
+          else if (t < 0.48) {
+            const k = (t - 1 / (rows - 1)) / (0.48 - 1 / (rows - 1));
+            y = prof.chestH - k * (prof.chestH * 0.85);
+            rx = prof.chestW * 0.50 + 0.020; rzB = prof.chestD * 0.50 + 0.020;
+            rzF = (prof.chestD * 0.50 + 0.022) + (prof.hasBustPhysics ? Math.sin(k * Math.PI) * 0.110 : 0); p = 0.62;
+          } else if (t < 0.75) {
+            const k = (t - 0.48) / 0.27; y = 0.04 - k * 0.18;
+            rx = (prof.chestW * 0.52) * (1 - k) + waistBaseR * k;
+            rzB = (prof.chestD * 0.52) * (1 - k) + waistBaseR * k; rzF = (prof.chestD * 0.54) * (1 - k) + waistBaseR * k; p = 0.88;
+          } else {
+            const k = (t - 0.75) / 0.25; y = -0.14 - k * 0.14;
+            rx = waistBaseR * (1 - k) + (prof.pelvisW * 0.50 + 0.024) * k;
+            rzB = waistBaseR * (1 - k) + (prof.pelvisD * 0.50 + 0.024) * k; rzF = rzB; p = 0.58;
+          }
+          const [x, z] = superPt(a, rx, rzF, rzB, p);
+          return V3(x, y, z);
+        },
+        damping: 2.9, flutter: 0.03, liftScale: 0.0,
+        stretchV: 0.90, compressV: 0.65, stretchH: 0.82, compressH: 0.30, bendV: 0.06, bendH: 0.04, shearStretch: 0.28,
+        elasticity: 0.78, maxStretch: 1.24, skin: 0.015,
+        collide: { tightWaist: 1.0, tightPelvis: 1.0, bust: 1.0, legL: 1.0, legR: 1.0 },
+        collideBoxes: { chest: true, hips: true },
+        tether: { top: 0.44, bottom: 0.30, curve: 1.0 },
+        colorFn: (r, c, rows) => { const col = suitBase.clone(); col.multiplyScalar(c % 2 === 0 ? 0.94 : 1.0); if (r <= 1) col.lerp(suitDark, r === 0 ? 0.85 : 0.35); if (r >= rows - 2) col.lerp(suitDark, 0.55); return col; }
+      });
+      clothSheets.push(bodysuitSheet);
+
+      if (sleeveStyle === 'short' || sleeveStyle === 'long') {
+        clothSheets.push(
+          createSleeveSheet({ sideTag: 'armL', shoulderBone: armRigL.shoulder, elbowBone: armRigL.elbow, prof, mat: bodysuitMat, root, parentGroup: strandGroup, style: sleeveStyle, renderOrder: 1 }),
+          createSleeveSheet({ sideTag: 'armR', shoulderBone: armRigR.shoulder, elbowBone: armRigR.elbow, prof, mat: bodysuitMat, root, parentGroup: strandGroup, style: sleeveStyle, renderOrder: 1 })
+        );
+      }
+
+      if (pantsStyle !== 'none') {
+        clothSheets.push(new UnifiedVerletPants({ joints, prof, mat: pantsMat, root, parentGroup: strandGroup, style: pantsStyle, renderOrder: 2 }));
+      }
+
+      const hasSkirt = outerOutfit === 'combat_skirt' || outerOutfit === 'skirt_and_coat';
+      if (hasSkirt) {
+        const baseCol = new THREE.Color(0xdc2626).lerp(new THREE.Color(0x7f1d1d), 0.35), beltCol = new THREE.Color(0x0f172a), trimCol = new THREE.Color(0xfca5a5).multiplyScalar(0.8);
+        const COLS = 28, pins = [];
+        for (let i = 0; i < COLS; i++) { const a = (i / COLS) * Math.PI * 2, pleat = (i % 2 === 0 ? 0.008 : -0.004); pins.push(V3(Math.sin(a) * (0.222 + pleat), 0.032, Math.cos(a) * (0.194 + pleat))); }
+        clothSheets.push(new VerletClothSheet({
+          anchorBone: hips, pinsLocal: pins, cols: COLS, rows: 10, rowHeight: 0.0395, flareOut: 0.0085, pleatDepth: 0.014,
+          closedLoop: true, mat: skirtMat, root, parentGroup: strandGroup, clothRole: 'skirt', renderOrder: 3,
+          damping: 1.9, flutter: 0.12, liftScale: 0.25, stretchH: 0.55, compressH: 0.10, bendV: 0.05, bendH: 0.03, shearStretch: 0.20,
+          elasticity: 0.7, maxStretch: 1.22, skin: 0.022,
+          collide: { pelvis: 0.72, waist: 0.92, leg: 0.92, foot: 1.0 },
+          collideBoxes: { hips: true, forearm: true }, // มือ/ท่อนแขนล่างดันกระโปรงได้
+          tether: { top: 0.34, bottom: 0.012, curve: 2.2 },
+          colorFn: (r, c, rows) => {
+            const k = baseCol.clone(); k.multiplyScalar((c % 2 === 0 ? 0.84 : 1.0) * (0.80 + 0.20 * Math.min(1, r / 3)));
+            if (r === 0) k.copy(beltCol); else if (r === 1) k.lerp(beltCol, 0.45);
+            if (r === rows - 1) k.copy(trimCol); else if (r === rows - 2) k.lerp(trimCol, 0.4);
+            return k;
+          }
+        }));
+      }
+
+      if (outerOutfit === 'jacket_coat_cloth' || outerOutfit === 'skirt_and_coat') {
+        const cBase = new THREE.Color(0x1e293b), cTrim = new THREE.Color(0x0f172a);
+        const extraOverSkirt = hasSkirt ? 0.035 : 0.0, extraOverArmor = showArmor ? 0.022 : 0.0;
+        clothSheets.push(new VerletClothSheet({
+          anchorBone: chest, cols: 26, rows: 13, closedLoop: false, mat: coatMat, root, parentGroup: strandGroup, clothRole: 'coat', renderOrder: 4,
+          restFn: (r, c, rows, cols) => {
+            const t = r / (rows - 1), y = (prof.chestH + 0.036) + (-0.68 - (prof.chestH + 0.036)) * t;
+            const a = -Math.PI * 0.72 + (c / (cols - 1)) * (Math.PI * 1.44), cosA = Math.cos(a), sinA = Math.sin(a);
+            const rx = (prof.chestW * 0.58 + 0.035 + extraOverArmor) + t * (0.145 + extraOverSkirt);
+            const rzF = (prof.chestD * (prof.hasBustPhysics ? 1.25 : 0.82) + 0.035 + extraOverArmor) + t * (0.125 + extraOverSkirt);
+            const rzB = (prof.chestD * 0.68 + 0.040 + extraOverArmor) + t * (0.145 + extraOverSkirt);
+            return V3(sinA * rx, y, cosA * (cosA < 0 ? rzF : rzB));
+          },
+          damping: 1.75, flutter: 0.22, stretchH: 0.88, compressH: 0.12, bendV: 0.06, bendH: 0.03, shearStretch: 0.20,
+          skin: (hasSkirt ? 0.044 : 0.036) + extraOverArmor,
+          collide: { tightWaist: 1.24, pelvis: hasSkirt ? 1.48 : 1.22, bust: 1.32, leg: hasSkirt ? 1.24 : 1.05, foot: 1.15 },
+          collideBoxes: { chest: true, hips: true, forearm: true }, // มือและปลายแขนดันชายโค้ท!
+          tether: { top: 0.34, bottom: 0.0, curve: 2.2 },
+          colorFn: (r, c, rows) => { const col = cBase.clone(); if (r === rows - 1 || c === 0 || c === 25) col.copy(cTrim); return col; }
+        }));
+        clothSheets.push(
+          createSleeveSheet({ sideTag: 'armL', shoulderBone: armRigL.shoulder, elbowBone: armRigL.elbow, prof, mat: coatMat, root, parentGroup: strandGroup, style: 'long', baseHex: 0x1e293b, trimHex: 0x0f172a, loose: 0.018, renderOrder: 4 }),
+          createSleeveSheet({ sideTag: 'armR', shoulderBone: armRigR.shoulder, elbowBone: armRigR.elbow, prof, mat: coatMat, root, parentGroup: strandGroup, style: 'long', baseHex: 0x1e293b, trimHex: 0x0f172a, loose: 0.018, renderOrder: 4 })
+        );
+      }
+
+      root.userData = {
+        gender, profile: prof, joints,
+        anim: {
+          crouchBlend: 0, proneBlend: 0, sprintBlend: 0, walkBlend: 0, aimBlend: 0,
+          hitDip: { y: 0, vy: 0 }, flinch: { pitch: 0, roll: 0, yaw: 0, velP: 0, velR: 0, velY: 0 },
+          waistFlinch: { crunch: 0, twist: 0, side: 0, vC: 0, vT: 0, vS: 0 },
+          legFlinchL: { hip: 0, knee: 0, vH: 0, vK: 0 }, legFlinchR: { hip: 0, knee: 0, vH: 0, vK: 0 }, stridePhase: 0
+        },
+        breastPhysics, clothSheets, bodysuitSheet
+      };
+      return root;
+    }
+
+    function applyCharacterImpact(root, worldDir, strength = 1.0, region = 'torso') {
+      const u = root?.userData; if (!u?.anim) return;
+      const invQ = new THREE.Quaternion(); root.getWorldQuaternion(invQ).invert();
+      const localDir = worldDir.clone().normalize().applyQuaternion(invQ), s = clamp(strength, 0.2, 3.5);
+      if (region === 'waist') { const wf = u.anim.waistFlinch; wf.vC += -7.8 * s; wf.vT += -localDir.x * 4.5 * s; wf.vS += -localDir.x * 5.2 * s; u.anim.hitDip.vy -= 1.0 * s; }
+      else if (region === 'leftLeg') { u.anim.legFlinchL.vH += 7.5 * s; u.anim.legFlinchL.vK -= 11.5 * s; u.anim.hitDip.vy -= 0.9 * s; }
+      else { u.anim.flinch.velP += localDir.z * 5.2 * s; u.anim.flinch.velR -= localDir.x * 4.6 * s; }
+      u.breastPhysics?.addImpulse(localDir.x * 1.4 * s, -1.2 * s, localDir.z * 1.6 * s);
+      for (const sh of u.clothSheets) sh.addImpulse(localDir.x * 1.5 * s, -1.0 * s, localDir.z * 1.6 * s);
+    }
+
+    function createSimpleRagdoll(charRoot, hitDir) {
+      const u = charRoot.userData, j = u.joints, prof = u.profile; charRoot.updateMatrixWorld(true);
+      const wp = (bone, off = V3()) => bone.localToWorld(off.clone());
+      const mkP = (p, r) => ({ pos: p.clone(), old: p.clone().addScaledVector(hitDir, -0.045), r });
+      const pts = [
+        mkP(wp(j.head, V3(0, 0.20, 0)), 0.145), mkP(wp(j.chest, V3(0, prof.chestH - 0.055, 0)), 0.165), mkP(wp(j.hips, V3(0, 0, 0)), 0.140),
+        mkP(wp(j.shoulderL), 0.095), mkP(wp(j.elbowL), 0.075), mkP(wp(j.handL, V3(0, -0.04, 0)), 0.065),
+        mkP(wp(j.shoulderR), 0.095), mkP(wp(j.elbowR), 0.075), mkP(wp(j.handR, V3(0, -0.04, 0)), 0.065),
+        mkP(wp(j.hipL), 0.105), mkP(wp(j.kneeL), 0.090), mkP(wp(j.footL, V3(0, -0.04, -0.03)), 0.095),
+        mkP(wp(j.hipR), 0.105), mkP(wp(j.kneeR), 0.090), mkP(wp(j.footR, V3(0, -0.04, -0.03)), 0.095),
+        mkP(wp(j.chest, V3(0, prof.chestH * 0.55, -0.18)), 0.110), mkP(wp(j.hips, V3(0, 0.02, -0.16)), 0.100),
+        mkP(wp(j.chest, V3(0, 0, 0)), 0.165), mkP(wp(j.head, V3(0, 0.11, -0.02)), 0.140)
+      ];
+      pts[15].helper = true; pts[16].helper = true;
+      const d = (a, b) => pts[a].pos.distanceTo(pts[b].pos), cons = [];
+      for (const grp of [[1, 17, 3, 6, 15], [2, 9, 12, 16]]) for (let i = 0; i < grp.length; i++) for (let k = i + 1; k < grp.length; k++) cons.push({ a: grp[i], b: grp[k], d: d(grp[i], grp[k]), s: 1 });
+      cons.push(
+        { a: 2, b: 17, d: d(2, 17), s: 1 }, { a: 2, b: 1, d: d(2, 1) * 0.9, minOnly: true, s: 0.7 },
+        { a: 1, b: 18, d: d(1, 18), s: 0.95 }, { a: 18, b: 0, d: d(18, 0), s: 1 }, { a: 1, b: 0, d: d(1, 0) * 0.92, minOnly: true, s: 0.7 },
+        { a: 3, b: 4, d: d(3, 4), s: 0.98 }, { a: 4, b: 5, d: d(4, 5), s: 0.98 }, { a: 6, b: 7, d: d(6, 7), s: 0.98 }, { a: 7, b: 8, d: d(7, 8), s: 0.98 },
+        { a: 9, b: 10, d: d(9, 10), s: 0.98 }, { a: 10, b: 11, d: d(10, 11), s: 0.98 }, { a: 12, b: 13, d: d(12, 13), s: 0.98 }, { a: 13, b: 14, d: d(13, 14), s: 0.98 }
+      );
+      return { pts, cons, charRoot };
+    }
+
+    const _rX = V3(), _rY = V3(), _rZ = V3(), _rM = new THREE.Matrix4(), _qHips = new THREE.Quaternion(), _qChest = new THREE.Quaternion(), _qRel = new THREE.Quaternion(), _qPInv = new THREE.Quaternion(), _vD = V3(), _yP = V3(0, 1, 0), _yN = V3(0, -1, 0);
+    function stepSimpleRagdoll(rg, dt) {
+      const sub = 3, h = dt / sub, gStep = 9.81 * h * h, dampA = Math.exp(-1.1 * h), tmp = V3();
+      for (let s = 0; s < sub; s++) {
+        for (const p of rg.pts) {
+          const vx = (p.pos.x - p.old.x) * dampA, vy = (p.pos.y - p.old.y) * dampA, vz = (p.pos.z - p.old.z) * dampA;
+          p.old.copy(p.pos); p.pos.x += vx; p.pos.y += vy - gStep; p.pos.z += vz;
+          if (!p.helper && p.pos.y < p.r) { p.pos.y = p.r; p.old.y = p.pos.y; p.old.x += (p.pos.x - p.old.x) * 0.25; p.old.z += (p.pos.z - p.old.z) * 0.25; }
+        }
+        for (let it = 0; it < 8; it++) {
+          for (const c of rg.cons) {
+            const pa = rg.pts[c.a].pos, pb = rg.pts[c.b].pos; tmp.subVectors(pb, pa); const len = tmp.length();
+            if (len < 1e-4 || (c.minOnly && len >= c.d)) continue;
+            const diff = ((len - c.d) / len) * 0.5 * c.s; pa.addScaledVector(tmp, diff); pb.addScaledVector(tmp, -diff);
+          }
+          for (const p of rg.pts) if (!p.helper && p.pos.y < p.r) p.pos.y = p.r;
+        }
+      }
+      const u = rg.charRoot.userData, j = u.joints, prof = u.profile, pts = rg.pts;
+      rg.charRoot.position.copy(pts[2].pos); rg.charRoot.rotation.set(0, 0, 0); j.hips.position.set(0, 0, 0);
+      const frame = (pb, pt, pl, pr, outQ) => {
+        _rY.subVectors(pt, pb).normalize(); _rX.subVectors(pr, pl); _rX.addScaledVector(_rY, -_rX.dot(_rY)).normalize();
+        _rZ.crossVectors(_rX, _rY).normalize(); _rM.makeBasis(_rX, _rY, _rZ); outQ.setFromRotationMatrix(_rM);
+      };
+      frame(pts[2].pos, pts[17].pos, pts[9].pos, pts[12].pos, _qHips); j.hips.quaternion.copy(_qHips);
+      frame(pts[17].pos, pts[1].pos, pts[3].pos, pts[6].pos, _qChest);
+      _qPInv.copy(_qHips).invert(); _qRel.copy(_qPInv).multiply(_qChest);
+      j.waist.quaternion.identity().slerp(_qRel, 0.35); j.chest.quaternion.copy(j.waist.quaternion).invert().multiply(_qRel);
+      const aim = (bU, bL, p0, p1, p2, qB) => {
+        _qPInv.copy(qB).invert(); _vD.subVectors(p1, p0).normalize().applyQuaternion(_qPInv); bU.quaternion.setFromUnitVectors(_yN, _vD);
+        _qPInv.copy(qB).multiply(bU.quaternion).invert(); _vD.subVectors(p2, p1).normalize().applyQuaternion(_qPInv); bL.quaternion.setFromUnitVectors(_yN, _vD);
+      };
+      aim(j.shoulderL, j.elbowL, pts[3].pos, pts[4].pos, pts[5].pos, _qChest); aim(j.shoulderR, j.elbowR, pts[6].pos, pts[7].pos, pts[8].pos, _qChest);
+      aim(j.hipL, j.kneeL, pts[9].pos, pts[10].pos, pts[11].pos, _qHips); aim(j.hipR, j.kneeR, pts[12].pos, pts[13].pos, pts[14].pos, _qHips);
+      _qPInv.copy(_qChest).invert(); _vD.subVectors(pts[18].pos, pts[1].pos).normalize().applyQuaternion(_qPInv); j.neck.quaternion.setFromUnitVectors(_yP, _vD);
+
+      rg.charRoot.updateMatrixWorld(true);
+      if (u.breastPhysics && j.bustL && j.bustR) {
+        u.breastPhysics.step(dt, j.chest);
+        for (const [pv, nd] of [[j.bustL, u.breastPhysics.left], [j.bustR, u.breastPhysics.right]]) {
+          pv.rotation.set(nd.pos.y * 2.6 + nd.pos.z * 0.9, 0, -nd.pos.x * 2.2);
+          const sy = clamp(1 + nd.pos.y * 1.75, 0.84, 1.18), sz = clamp(1 - nd.pos.z * 1.35, 0.85, 1.18);
+          pv.scale.set(clamp(1 / Math.sqrt(sy * sz), 0.87, 1.15), sy, sz);
+        }
+      }
+      const col = buildBodyCollisionData(j, prof);
+      for (const sh of u.clothSheets) {
+        sh.tetherScale = (sh.clothRole === 'skirt' || sh.clothRole === 'coat') ? 0.22 * state.tetherScale : state.tetherScale;
+        sh.step(dt, col.spheres, 0, col.boxes); sh.syncVisuals();
+      }
+      return col;
+    }
+
+    function updateDemoCharacter(root, dt, now, pose) {
+      const u = root.userData, j = u.joints, prof = u.profile, anim = u.anim;
+      const crouch = pose === 'crouch', prone = pose === 'prone', isSprint = pose === 'sprint', isWalk = pose === 'walk', isJump = pose === 'jump', isAim = pose === 'aim';
+      const horizSpeed = isSprint ? 8.5 : isWalk ? 4.5 : 0;
+
+      anim.crouchBlend = damp(anim.crouchBlend, crouch ? 1 : 0, 11, dt);
+      anim.proneBlend = damp(anim.proneBlend, prone ? 1 : 0, 9, dt);
+      anim.sprintBlend = damp(anim.sprintBlend, isSprint ? 1 : 0, 10, dt);
+      anim.walkBlend = damp(anim.walkBlend, isWalk ? 1 : 0, 10, dt);
+      anim.aimBlend = damp(anim.aimBlend, isAim ? 1 : 0, 10, dt);
+
+      const fl = anim.flinch; reactStep(fl, 'pitch', 'velP', dt, -0.30, 0.30); reactStep(fl, 'roll', 'velR', dt, -0.26, 0.26); reactStep(fl, 'yaw', 'velY', dt, -0.30, 0.30);
+      const wf = anim.waistFlinch; reactStep(wf, 'crunch', 'vC', dt, -0.40, 0.24); reactStep(wf, 'twist', 'vT', dt, -0.34, 0.34); reactStep(wf, 'side', 'vS', dt, -0.30, 0.30);
+      for (const lf of [anim.legFlinchL, anim.legFlinchR]) { reactStep(lf, 'hip', 'vH', dt, -0.30, 0.32); reactStep(lf, 'knee', 'vK', dt, -0.70, 0.0); }
+      reactStep(anim.hitDip, 'y', 'vy', dt, -0.06, 0.0);
+
+      const g = prof.gait;
+      anim.stridePhase += dt * (horizSpeed > 0.25 ? (3.6 + horizSpeed * 1.02) * g.cadence : 0);
+      const ph = anim.stridePhase, s = Math.sin(ph), moveAmt = clamp(horizSpeed / 5.0, 0, 1), idleAmt = 1 - moveAmt;
+
+      let jArc = 0, jHipL = 0, jHipR = 0, jKneeL = 0, jKneeR = 0;
+      if (isJump) { const jp = ((now * 0.0014) % 1); jArc = Math.sin(jp * Math.PI); jHipL = 0.72 * jArc; jKneeL = -1.35 * jArc; jHipR = 0.15 * jArc; jKneeR = -0.95 * jArc; }
+      root.position.set(0, jArc * 0.85, 0);
+
+      const legStride = (0.46 * anim.walkBlend + g.strideLen * 1.2 * anim.sprintBlend);
+      const standHipL = s * legStride + jHipL + anim.legFlinchL.hip;
+      const standHipR = -s * legStride + jHipR + anim.legFlinchR.hip;
+      const kneeAmp = 0.72 * anim.walkBlend + 1.38 * anim.sprintBlend;
+      const standKneeL = -(0.06 + Math.max(0, Math.cos(ph + 0.25)) * kneeAmp) + jKneeL + anim.legFlinchL.knee;
+      const standKneeR = -(0.06 + Math.max(0, Math.cos(ph + Math.PI + 0.25)) * kneeAmp) + jKneeR + anim.legFlinchR.knee;
+
+      const cb = anim.crouchBlend, pb = anim.proneBlend, ab = anim.aimBlend;
+      const hipL_X = (standHipL * (1 - cb) + (1.42 * idleAmt) * cb) * (1 - pb) + 0.04 * pb;
+      const hipR_X = (standHipR * (1 - cb) + (0.34 * idleAmt) * cb) * (1 - pb) + 0.04 * pb;
+      const kneeL_X = (standKneeL * (1 - cb) + -2.15 * cb) * (1 - pb) - 0.06 * pb;
+      const kneeR_X = (standKneeR * (1 - cb) + -1.95 * cb) * (1 - pb) - 0.06 * pb;
+
+      const strideVault = (1 - Math.abs(s)) * (0.036 * anim.walkBlend + 0.068 * anim.sprintBlend);
+      j.hips.position.y = ((prof.hipY - 0.02 * moveAmt + strideVault + anim.hitDip.y) * (1 - cb) + (prof.hipY - 0.47) * cb) * (1 - pb) + 0.145 * pb;
+      j.hips.rotation.set(pb * -1.48, -s * g.hipTwistY * moveAmt * (1 - pb), s * g.hipSwayZ * moveAmt * (1 - pb));
+
+      const standSplay = prof.gender === 'female' ? 0.02 : 0.04;
+      j.hipL.rotation.set(softClamp(hipL_X, -0.95, 1.9, 0.2), 0, -standSplay - cb * 0.08 - pb * 0.09);
+      j.hipR.rotation.set(softClamp(hipR_X, -0.95, 1.9, 0.2), 0, standSplay + cb * 0.08 + pb * 0.09);
+      j.kneeL.rotation.set(softClamp(kneeL_X, -2.45, -0.02, 0.12), 0, 0);
+      j.kneeR.rotation.set(softClamp(kneeR_X, -2.45, -0.02, 0.12), 0, 0);
+      j.footL.rotation.set((-(hipL_X + kneeL_X) + s * 0.22 * moveAmt * (1 - cb)) * (1 - pb) - 1.22 * pb, 0, 0);
+      j.footR.rotation.set((-(hipR_X + kneeR_X) - s * 0.22 * moveAmt * (1 - cb)) * (1 - pb) - 1.22 * pb, 0, 0);
+
+      const crouchHunch = cb * -0.26, forwardLean = -0.18 * anim.sprintBlend;
+      const waistYaw = s * g.hipTwistY * 0.85 * moveAmt + fl.yaw * 0.4 + wf.twist;
+      j.waist.rotation.set(forwardLean * 0.5 + crouchHunch * 0.55 + pb * 0.16 + fl.pitch * 0.45 + wf.crunch * 0.68, waistYaw, fl.roll * 0.45 + wf.side * 0.65);
+      j.chest.rotation.set(forwardLean * 0.5 + crouchHunch * 0.45 + pb * 0.18 + fl.pitch * 0.55 + wf.crunch * 0.38, fl.yaw * 0.6 + wf.twist * 0.35 + ab * 0.14, fl.roll * 0.55 + wf.side * 0.35);
+      j.neck.rotation.set(pb * 0.54 + fl.pitch * 0.25 - wf.crunch * 0.25, -fl.yaw * 0.3 - ab * 0.1, 0);
+      j.head.rotation.set(pb * 0.50, 0, 0);
+
+      const armPump = (0.38 * anim.walkBlend + 0.72 * anim.sprintBlend) * s, aimWave = Math.sin(now * 0.0025) * 0.06 * ab;
+      j.shoulderL.rotation.set((-armPump + pb * 0.75 + jArc * 0.25) * (1 - ab) + (0.85 + aimWave) * ab, -0.35 * ab, (-0.12 - jArc * 0.45 - cb * 0.08) * (1 - ab) - 0.15 * ab);
+      j.shoulderR.rotation.set((armPump + pb * 0.75 + jArc * 0.25) * (1 - ab) + (0.95 + aimWave) * ab, 0.28 * ab, (0.12 + jArc * 0.45 + cb * 0.08) * (1 - ab) + 0.08 * ab);
+      j.elbowL.rotation.set((-0.22 - anim.sprintBlend * 0.85 - pb * 0.65) * (1 - ab) - 1.35 * ab, 0, 0);
+      j.elbowR.rotation.set((-0.22 - anim.sprintBlend * 0.85 - pb * 0.65) * (1 - ab) - 1.45 * ab, 0, 0);
+
+      const bp = u.breastPhysics;
+      if (bp && j.bustL && j.bustR) {
+        bp.step(dt, j.chest);
+        const applyP = (pv, nd) => {
+          pv.rotation.set(nd.pos.y * 2.6 + nd.pos.z * 1.1, 0, -nd.pos.x * 2.3);
+          const sz = clamp(1 - nd.pos.z * 1.4, 0.62, 1.22), sy = clamp(1 + nd.pos.y * 1.75, 0.84, 1.26);
+          pv.scale.set(clamp(1 / Math.sqrt(sy * sz), 0.87, 1.32), sy, sz);
+        };
+        applyP(j.bustL, bp.left); applyP(j.bustR, bp.right);
+      }
+
+      root.updateMatrixWorld(true);
+      const col = buildBodyCollisionData(j, prof);
+      for (const sh of u.clothSheets) {
+        sh.tetherScale = state.tetherScale;
+        if (sh.clothRole === 'bodysuit') sh.skin = state.skin;
+        else if (sh.clothRole === 'pants') sh.skin = state.skin + 0.002 + (sh.loose * 0.3);
+        else if (sh.clothRole === 'sleeve') sh.skin = Math.max(0.010, state.skin * 0.85 + (sh.baseSkin - 0.012));
+        sh.step(dt, col.spheres, 0, col.boxes);
+        sh.syncVisuals();
+      }
+      return col;
+    }
+
+    const canvas = document.getElementById('c');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.shadowMap.enabled = true;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x131c2e);
+    scene.fog = new THREE.Fog(0x131c2e, 8, 28);
+
+    const camera = new THREE.PerspectiveCamera(45, 1, 0.05, 100);
+    const camTarget = V3(0, 0.92, 0);
+    let camTheta = Math.PI - 0.42, camPhi = 1.36, camDist = 2.55;
+
+    const updateCamera = () => {
+      const sinP = Math.sin(camPhi);
+      camera.position.set(
+        camTarget.x + camDist * sinP * Math.sin(camTheta),
+        camTarget.y + camDist * Math.cos(camPhi),
+        camTarget.z + camDist * sinP * Math.cos(camTheta)
+      );
+      camera.lookAt(camTarget);
+    };
+    const resizeRenderer = () => {
+      const w = Math.max(200, canvas.clientWidth || window.innerWidth), h = Math.max(200, canvas.clientHeight || window.innerHeight);
+      camera.aspect = w / h; camera.updateProjectionMatrix(); renderer.setSize(w, h, false);
+    };
+    resizeRenderer();
+    if (window.ResizeObserver) new ResizeObserver(resizeRenderer).observe(document.body);
+    window.addEventListener('resize', resizeRenderer);
+
+    let dragBtn = -1, lastX = 0, lastY = 0;
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('pointerdown', (e) => { dragBtn = e.button; lastX = e.clientX; lastY = e.clientY; canvas.setPointerCapture?.(e.pointerId); });
+    canvas.addEventListener('pointermove', (e) => {
+      if (dragBtn < 0) return;
+      const dx = e.clientX - lastX, dy = e.clientY - lastY; lastX = e.clientX; lastY = e.clientY;
+      if (dragBtn === 0) { camTheta -= dx * 0.008; camPhi = clamp(camPhi - dy * 0.008, 0.12, Math.PI - 0.12); }
+      else {
+        const right = V3().setFromMatrixColumn(camera.matrixWorld, 0), up = V3().setFromMatrixColumn(camera.matrixWorld, 1);
+        camTarget.addScaledVector(right, -dx * 0.002 * camDist).addScaledVector(up, dy * 0.002 * camDist);
+      }
+    });
+    window.addEventListener('pointerup', () => { dragBtn = -1; });
+    canvas.addEventListener('wheel', (e) => { e.preventDefault(); camDist = clamp(camDist * (1 + e.deltaY * 0.001), 0.65, 8.0); }, { passive: false });
+
+    scene.add(new THREE.HemisphereLight(0xdbeafe, 0x334155, 1.15));
+    const sun = new THREE.DirectionalLight(0xfff7ed, 2.0);
+    sun.position.set(2.5, 5, -3); sun.castShadow = true; sun.shadow.mapSize.set(1024, 1024); scene.add(sun);
+
+    const floor = new THREE.Mesh(new THREE.CircleGeometry(6, 48), new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.92 }));
+    floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
+    scene.add(new THREE.GridHelper(10, 20, 0x38bdf8, 0x334155));
+
+    const state = {
+      gender: 'female', sleeveStyle: 'long', pantsStyle: 'cargo', outerOutfit: 'none', showArmor: true, bareBase: true,
+      pose: 'idle', skin: 0.014, tetherScale: 1.0, wireframe: false, showSpheres: false
+    };
+
+    let charRoot = null, ragdoll = null;
+    const dbgGroup = new THREE.Group(); scene.add(dbgGroup);
+    const dbgSphereGeo = new THREE.SphereGeometry(1, 10, 8);
+    const dbgSphereMat = new THREE.MeshBasicMaterial({ color: 0x34d399, wireframe: true, transparent: true, opacity: 0.32 });
+    const dbgBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+    const dbgBoxMatTorso = new THREE.MeshBasicMaterial({ color: 0x38bdf8, wireframe: true, transparent: true, opacity: 0.70 });
+    const dbgBoxMatArm = new THREE.MeshBasicMaterial({ color: 0xfacc15, wireframe: true, transparent: true, opacity: 0.75 });
+    const dbgBoxes = [];
+
+    function updateDebugColliders(col) {
+      dbgGroup.visible = state.showSpheres;
+      for (const b of dbgBoxes) b.visible = false;
+      if (!state.showSpheres) return;
+      while (dbgGroup.children.length < col.spheres.length) dbgGroup.add(new THREE.Mesh(dbgSphereGeo, dbgSphereMat));
+      for (let i = 0; i < dbgGroup.children.length; i++) {
+        const m = dbgGroup.children[i];
+        if (i < col.spheres.length) { m.visible = true; m.position.copy(col.spheres[i].c); m.scale.setScalar(col.spheres[i].r); }
+        else m.visible = false;
+      }
+      while (dbgBoxes.length < col.boxes.length) {
+        const m = new THREE.Mesh(dbgBoxGeo, dbgBoxes.length < 2 ? dbgBoxMatTorso : dbgBoxMatArm);
+        m.visible = false; scene.add(m); dbgBoxes.push(m);
+      }
+      for (let i = 0; i < col.boxes.length; i++) {
+        const bx = col.boxes[i], m = dbgBoxes[i];
+        m.visible = true; m.matrixAutoUpdate = false;
+        const pad = bx.tag.startsWith('arm') ? 0.012 : state.skin;
+        const localM = new THREE.Matrix4().compose(bx.center, new THREE.Quaternion(), V3((bx.half.x + pad) * 2, (bx.half.y + pad) * 2, (bx.half.z + pad) * 2));
+        m.matrix.copy(bx.mat).multiply(localM);
+      }
+    }
+
+    function rebuildCharacter() {
+      if (charRoot) scene.remove(charRoot);
+      ragdoll = null;
+      charRoot = createDemoCharacter(state);
+      scene.add(charRoot);
+      for (const sh of charRoot.userData.clothSheets) sh.mesh.material.wireframe = state.wireframe;
+    }
+    rebuildCharacter();
+
+    document.getElementById('g-female').onclick = () => { state.gender = 'female'; document.getElementById('g-female').classList.add('active'); document.getElementById('g-male').classList.remove('active'); rebuildCharacter(); };
+    document.getElementById('g-male').onclick = () => { state.gender = 'male'; document.getElementById('g-male').classList.add('active'); document.getElementById('g-female').classList.remove('active'); rebuildCharacter(); };
+    document.getElementById('sel-sleeve').onchange = (e) => { state.sleeveStyle = e.target.value; rebuildCharacter(); };
+    document.getElementById('sel-pants').onchange = (e) => { state.pantsStyle = e.target.value; rebuildCharacter(); };
+    document.getElementById('sel-outer').onchange = (e) => { state.outerOutfit = e.target.value; rebuildCharacter(); };
+    document.getElementById('chk-armor').onchange = (e) => { state.showArmor = e.target.checked; rebuildCharacter(); };
+    document.getElementById('chk-bare-base').onchange = (e) => { state.bareBase = e.target.checked; rebuildCharacter(); };
+    document.getElementById('chk-wire').onchange = (e) => { state.wireframe = e.target.checked; for (const sh of charRoot.userData.clothSheets) sh.mesh.material.wireframe = state.wireframe; };
+    document.getElementById('chk-spheres').onchange = (e) => { state.showSpheres = e.target.checked; };
+
+    document.querySelectorAll('#pose-btns button').forEach(btn => {
+      btn.onclick = () => {
+        if (ragdoll) rebuildCharacter();
+        document.querySelectorAll('#pose-btns button').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active'); state.pose = btn.dataset.pose;
+      };
+    });
+
+    document.getElementById('btn-hit-gut').onclick = () => { if (!ragdoll) applyCharacterImpact(charRoot, V3(0.2, 0, 1), 1.4, 'waist'); };
+    document.getElementById('btn-hit-leg').onclick = () => { if (!ragdoll) applyCharacterImpact(charRoot, V3(0.1, 0, 1), 1.5, 'leftLeg'); };
+    document.getElementById('btn-ragdoll').onclick = () => { if (!ragdoll) ragdoll = createSimpleRagdoll(charRoot, V3(0.15, 0, 1)); };
+    document.getElementById('btn-reset').onclick = () => rebuildCharacter();
+
+    document.getElementById('s-skin').oninput = (e) => { state.skin = Number(e.target.value) / 1000; document.getElementById('v-skin').textContent = `${e.target.value}mm`; };
+    document.getElementById('s-tether').oninput = (e) => { state.tetherScale = Number(e.target.value) / 100; document.getElementById('v-tether').textContent = `${state.tetherScale.toFixed(2)}x`; };
+
+    let prev = performance.now(), frames = 0, fpsT = 0, clothMs = 0;
+    const statsEl = document.getElementById('stats');
+    function animate() {
+      requestAnimationFrame(animate);
+      try {
+        const now = performance.now(), dt = Math.min(0.033, Math.max(0.001, (now - prev) / 1000));
+        prev = now;
+        const t0 = performance.now();
+        const col = ragdoll ? stepSimpleRagdoll(ragdoll, dt) : updateDemoCharacter(charRoot, dt, now, state.pose);
+        clothMs = damp(clothMs, performance.now() - t0, 8, dt);
+        updateDebugColliders(col);
+        updateCamera();
+        renderer.render(scene, camera);
+        frames++; fpsT += dt;
+        if (fpsT >= 0.35) {
+          const fps = Math.round(frames / fpsT); frames = 0; fpsT = 0;
+          let v = 0, c = 0; for (const s of charRoot.userData.clothSheets) { v += s.pts.length; c += s.constraints.length; }
+          statsEl.innerHTML = `FPS: ${fps}<br>Physics+Anim: ${clothMs.toFixed(2)} ms<br>Cloth Verts: ${v} | Links: ${c}`;
+        }
+      } catch (err) {
+        showErr(err.message || String(err));
+      }
+    }
+    animate();
+  </script>
+</body>
+</html>
